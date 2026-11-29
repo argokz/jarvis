@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import websockets
 
 from . import files, pc
 
@@ -327,10 +328,57 @@ class Workstation:
         self.confirm = confirm  # Confirmations для опасных действий от имени модели
         self.bridge = BrowserBridge()
         self._desktop_cache: tuple[float, list[dict]] | None = None
+        self._cdp_ws: Any = None
+        self._cdp_seq = 0
+        self._cdp_lock = asyncio.Lock()
 
     # ── 1. Вкладки браузера ──────────────────────────────────────────────────
 
+    async def _cdp_ws_call(self, method: str, params: dict | None = None) -> dict | None:
+        """Официальный мост Chrome 146+ через ~/.config/google-chrome/DevToolsActivePort (chrome://inspect/#remote-debugging)."""
+        port_file = Path.home() / ".config" / "google-chrome" / "DevToolsActivePort"
+        if not port_file.is_file():
+            return None
+        async with self._cdp_lock:
+            if self._cdp_ws is None:
+                try:
+                    lines = port_file.read_text(encoding="utf-8").strip().splitlines()
+                    if len(lines) < 2 or not lines[0].isdigit():
+                        return None
+                    uri = f"ws://127.0.0.1:{lines[0]}{lines[1]}"
+                    self._cdp_ws = await websockets.connect(uri, open_timeout=8.0, close_timeout=1.0)
+                except Exception:
+                    self._cdp_ws = None
+                    return None
+            self._cdp_seq += 1
+            req_id = self._cdp_seq
+            try:
+                await self._cdp_ws.send(json.dumps({"id": req_id, "method": method, "params": params or {}}))
+                while True:
+                    raw = await asyncio.wait_for(self._cdp_ws.recv(), timeout=5.0)
+                    msg = json.loads(raw)
+                    if msg.get("id") == req_id:
+                        return msg.get("result") or {}
+            except Exception:
+                with contextlib.suppress(Exception):
+                    await self._cdp_ws.close()
+                self._cdp_ws = None
+                return None
+
     async def _cdp_tabs(self) -> list[dict] | None:
+        ws_res = await self._cdp_ws_call("Target.getTargets")
+        if ws_res and isinstance(ws_res.get("targetInfos"), list):
+            return [
+                {
+                    "id": str(t.get("targetId", "")),
+                    "title": str(t.get("title") or "")[:200],
+                    "url": str(t.get("url") or "")[:500],
+                    "active": bool(t.get("attached")),
+                    "audible": False,
+                }
+                for t in ws_res["targetInfos"]
+                if isinstance(t, dict) and t.get("type") == "page" and not str(t.get("url") or "").startswith("chrome://omnibox")
+            ]
         if not self.cdp_url:
             return None
         try:
@@ -413,9 +461,13 @@ class Workstation:
         if info["mode"] == "cdp":
             if not matched:
                 raise WorkstationError(f"вкладка не найдена: {query or tab_id}")
-            async with httpx.AsyncClient(timeout=2.0) as client:
+            if self._cdp_ws is not None:
                 for t in matched:
-                    await client.get(f"{self.cdp_url}/json/close/{t['id']}")
+                    await self._cdp_ws_call("Target.closeTarget", {"targetId": t["id"]})
+            else:
+                async with httpx.AsyncClient(timeout=2.0) as client:
+                    for t in matched:
+                        await client.get(f"{self.cdp_url}/json/close/{t['id']}")
             return {"ok": True, "closed": [t["title"] or t["url"] for t in matched]}
         raise WorkstationError(
             "для закрытия отдельных вкладок в Chrome/Firefox подключите расширение из папки "
@@ -440,8 +492,11 @@ class Workstation:
             if not matched:
                 raise WorkstationError(f"вкладка не найдена: {query or tab_id}")
             target = matched[0]
-            async with httpx.AsyncClient(timeout=2.0) as client:
-                await client.get(f"{self.cdp_url}/json/activate/{target['id']}")
+            if self._cdp_ws is not None:
+                await self._cdp_ws_call("Target.activateTarget", {"targetId": target["id"]})
+            else:
+                async with httpx.AsyncClient(timeout=2.0) as client:
+                    await client.get(f"{self.cdp_url}/json/activate/{target['id']}")
             return {"ok": True, "tab": target["title"] or target["url"]}
         raise WorkstationError("переключение между вкладками требует подключённого расширения extensions/jarvis-tabs")
 

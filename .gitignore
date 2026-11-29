@@ -1,6 +1,7 @@
 .venv/
 .env
 .claude/
+extensions/jarvis-tabs/local_conn.json
 data/
 vault/
 __pycache__/

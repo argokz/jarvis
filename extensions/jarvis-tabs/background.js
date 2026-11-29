@@ -67,11 +67,34 @@ async function handleCommand(msg) {
   }
 }
 
+async function loadBundledConfig() {
+  try {
+    const resp = await fetch(chrome.runtime.getURL("local_conn.json"), { cache: "no-store" });
+    if (!resp.ok) return null;
+    const data = await resp.json();
+    if (data && typeof data.token === "string" && data.token.trim()) {
+      const cfg = {
+        server: (data.server || "http://127.0.0.1:8000").trim(),
+        token: data.token.trim(),
+      };
+      await chrome.storage.local.set(cfg);
+      return cfg;
+    }
+  } catch {
+    /* файла нет — ручная настройка через popup */
+  }
+  return null;
+}
+
 async function connect() {
   clearTimeout(reconnectTimer);
   if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
 
-  const cfg = await chrome.storage.local.get(["server", "token"]);
+  let cfg = await chrome.storage.local.get(["server", "token"]);
+  if (!cfg.token) {
+    const bundled = await loadBundledConfig();
+    if (bundled) cfg = bundled;
+  }
   if (!cfg.token) {
     await chrome.storage.local.set({ status: "no_token" });
     return;
@@ -100,6 +123,13 @@ async function connect() {
 
   sock.onclose = async (ev) => {
     if (ws === sock) ws = null;
+    if (ev.code === 4401) {
+      const bundled = await loadBundledConfig();
+      if (bundled && bundled.token !== cfg.token) {
+        reconnectTimer = setTimeout(connect, 1000);
+        return;
+      }
+    }
     await chrome.storage.local.set({ status: ev.code === 4401 ? "bad_token" : "offline" });
     if (ev.code !== 4401) {
       reconnectTimer = setTimeout(connect, 4000);
