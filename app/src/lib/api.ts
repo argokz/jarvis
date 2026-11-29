@@ -265,6 +265,33 @@ export interface ChatReply {
   cost_usd: number | null;
 }
 
+export type AssistantMode = "normal" | "focus" | "guests" | "night";
+export interface HomeReport {
+  climate: { area: string; readings: string[] }[];
+  active: { entity_id: string; name: string; area: string; domain: string }[];
+  offline: { entity_id: string; name: string; area: string }[];
+  power_w: number | null;
+  text: string;
+}
+export interface PcSink {
+  id: string;
+  name: string;
+  default: boolean;
+}
+export interface PcTelemetry {
+  enabled: boolean;
+  ts?: number;
+  cpu_pct?: number;
+  ram_pct?: number;
+  ram_used_gb?: number;
+  ram_total_gb?: number;
+  disk_free_gb?: number;
+  temp_c?: number | null;
+  mic_busy?: boolean;
+  mic_apps?: string[];
+  camera_busy?: boolean;
+  sinks?: PcSink[];
+}
 export interface ActiveTasks {
   agent_busy: boolean;
   scenarios: string[];
@@ -421,6 +448,8 @@ export class Api {
   discardRun = (id: string) => this.post<unknown>(`/runs/${encodeURIComponent(id)}/discard`);
 
   me = () => this.req<{ role: Role; user: string; name: string }>("/me");
+  mode = () => this.req<{ mode: AssistantMode; modes: AssistantMode[] }>("/mode");
+  setMode = (mode: AssistantMode) => this.post<{ ok: boolean; mode: AssistantMode }>("/mode", { mode });
   access = () => this.req<AccessList>("/access");
   settings = () => this.req<SettingsReport>("/settings");
   saveSettings = (changes: Record<string, string | null>) =>
@@ -479,8 +508,13 @@ export class Api {
   voiceTimings = (limit = 50) => this.req<VoiceTimings>(`/voice/timings?limit=${limit}`);
   spending = (days = 14) => this.req<SpendingReport>(`/stats/spending?days=${days}`);
   activeTasks = () => this.req<ActiveTasks>("/tasks/active");
+  pcTelemetry = () => this.req<PcTelemetry>("/pc/telemetry");
+  pcSetSink = (sink_id: string) => this.post<{ ok: boolean; text: string }>("/pc/audio-output", { sink_id });
+  pcPower = (action: "lock" | "suspend") => this.post<{ ok: boolean; text: string }>("/pc/power", { action });
   vaultSearch = (q: string, limit = 8) =>
     this.req<VaultHit[]>(`/vault/search?${new URLSearchParams({ q, limit: String(limit) })}`);
+  memoryDigest = () =>
+    this.post<{ ok: boolean; file: string; turns: number; spent_usd: number; summary: string }>("/memory/digest");
   speechCheck = () => this.req<SpeechCheck>("/status/speech", { method: "POST" });
   speechPreview = async (voice = "", text = ""): Promise<Blob> => {
     const c = this.conn();
@@ -498,6 +532,12 @@ export class Api {
     return r.blob();
   };
   home = () => this.req<HomeOverview>("/home");
+  homeReport = () => this.req<HomeReport>("/home/report");
+  homeBroadcast = (text: string) =>
+    this.post<{ ok: boolean; speakers: string[]; count: number }>("/home/broadcast", { text });
+  homeUndo = () => this.post<{ ok: boolean; entity_id: string; name: string; action: string }>("/home/undo");
+  homeCaptureScene = (name: string, area = "", phrases: string[] = []) =>
+    this.post<{ ok: boolean; text: string; steps_count: number }>("/home/scenes/capture", { name, area, phrases });
   homeAct = (id: string, action: HomeAction, value?: number) =>
     this.req<{ ok: boolean }>(`/home/entity/${encodeURIComponent(id)}`, {
       method: "POST",

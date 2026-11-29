@@ -18,6 +18,8 @@ const SOURCE: Record<string, string> = { app: "из приложения", env: 
 const LIVE = new Set([
   "JARVIS_WAKE_WORDS", "JARVIS_TTS_VOICE", "JARVIS_QUIET_HOURS",
   "JARVIS_CONFIRM_ENTITIES", "JARVIS_WEBHOOK_TOKEN",
+  "JARVIS_MODE", "JARVIS_AGENT_SOFT_USD",
+  "JARVIS_DOOR_ALERT_MIN", "JARVIS_EXTRA_MCP", "JARVIS_DAILY_DIGEST_AT",
 ]); // ядро применяет сразу, без перезапуска
 const previewing = ref(false);
 let previewAudio: HTMLAudioElement | null = null;

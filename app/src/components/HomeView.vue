@@ -4,10 +4,10 @@
  * «Сейчас» показывает только включённое и то, что не на связи; «Все» — дом по комнатам.
  */
 import { computed, onMounted, reactive, ref, watch } from "vue";
-import type { HomeItem } from "../lib/api";
+import type { HomeItem, HomeReport } from "../lib/api";
 import { desktop } from "../lib/desktop";
 import { groupHome, iconOf, layoutRooms, nowView, type PillKind, pillOf, quiet, reading } from "../lib/home";
-import { flowAnswer, flowClose, flowOpen, homeAct, homeReload, refreshHome, refreshScenarios, state } from "../lib/state";
+import { api, flowAnswer, flowClose, flowOpen, homeAct, homeReload, refreshHome, refreshScenarios, state } from "../lib/state";
 import DeviceTile from "./DeviceTile.vue";
 import HomeSummary from "./HomeSummary.vue";
 import Icon from "./Icon.vue";
@@ -90,6 +90,72 @@ watch(rooms, (list) => {
 });
 const lightsOff = (list: HomeItem[]) => list.forEach((i) => void homeAct(i, "off"));
 
+// --- объявления на колонки, отчёт, отмена и снимок сцены ---
+const showBroadcast = ref(false);
+const broadcastText = ref("");
+const homeNote = ref("");
+const homeReport = ref<HomeReport | null>(null);
+const showReport = ref(false);
+const capturingRoom = ref<string | null>(null);
+const captureName = ref("");
+const capturePhrase = ref("");
+
+async function sendBroadcast() {
+  const txt = broadcastText.value.trim();
+  if (!txt) return;
+  homeNote.value = "";
+  try {
+    const r = await api.homeBroadcast(txt);
+    broadcastText.value = "";
+    showBroadcast.value = false;
+    homeNote.value = r.count ? `📢 Произнесено на колонках (${r.speakers.join(", ")})` : "📢 Отправлено голосовым клиентам";
+  } catch (e) {
+    state.homeError = e instanceof Error ? e.message : String(e);
+  }
+}
+
+async function toggleReport() {
+  showReport.value = !showReport.value;
+  if (showReport.value) {
+    try {
+      homeReport.value = await api.homeReport();
+    } catch (e) {
+      state.homeError = e instanceof Error ? e.message : String(e);
+      showReport.value = false;
+    }
+  }
+}
+
+async function undoLast() {
+  homeNote.value = "";
+  try {
+    const r = await api.homeUndo();
+    homeNote.value = `↩ Возвращено: ${r.name}`;
+    await refreshHome();
+  } catch (e) {
+    state.homeError = e instanceof Error ? e.message : String(e);
+  }
+}
+
+function startCapture(roomName: string) {
+  capturingRoom.value = roomName;
+  captureName.value = roomName ? `${roomName} вечер` : "Вечер дома";
+  capturePhrase.value = roomName ? `включи уют в ${roomName.toLowerCase()}` : "сцена вечер";
+}
+
+async function saveCapturedScene() {
+  if (capturingRoom.value === null || !captureName.value.trim()) return;
+  try {
+    const phrases = capturePhrase.value.split(/[,;]/).map((s) => s.trim()).filter(Boolean);
+    const r = await api.homeCaptureScene(captureName.value.trim(), capturingRoom.value, phrases);
+    capturingRoom.value = null;
+    homeNote.value = `✨ Сцена сохранена (${r.steps_count} шаг.)`;
+    await refreshScenarios();
+  } catch (e) {
+    state.homeError = e instanceof Error ? e.message : String(e);
+  }
+}
+
 // --- мастер добавления ---
 const answers = reactive<Record<string, unknown>>({});
 watch(
@@ -125,6 +191,15 @@ function submit() {
             <Icon name="close" :size="14" />
           </button>
         </div>
+        <button v-if="state.role !== 'simple' && state.home" class="small" :class="{ on: showBroadcast }" @click="showBroadcast = !showBroadcast">
+          📢 Объявить
+        </button>
+        <button v-if="state.role !== 'simple' && state.home" class="small" :class="{ on: showReport }" @click="toggleReport">
+          📊 Сводка
+        </button>
+        <button v-if="state.role !== 'simple' && state.home" class="small" title="Отменить последнюю команду" @click="undoLast">
+          ↩ Отменить
+        </button>
         <button v-if="state.role === 'owner'" class="small" :class="{ on: adding }" :aria-expanded="adding" @click="adding = !adding">
           <Icon name="plus" :size="15" />
           <span>Устройство</span>
@@ -136,6 +211,34 @@ function submit() {
     </div>
 
     <div v-if="state.homeError" class="card err small" role="alert" @click="state.homeError = ''">{{ state.homeError }}</div>
+    <div v-if="homeNote" class="card ok-note small" role="status" @click="homeNote = ''">{{ homeNote }}</div>
+
+    <form v-if="showBroadcast" class="card quick-bar" @submit.prevent="sendBroadcast">
+      <b>📢 Объявление на все колонки</b>
+      <div class="quick-row">
+        <input v-model="broadcastText" placeholder="Ужин готов! / Всем к столу" />
+        <button type="button" class="small" @click="broadcastText = 'Всем к столу!'">К столу</button>
+        <button class="small primary" :disabled="!broadcastText.trim()">Сказать</button>
+      </div>
+    </form>
+
+    <div v-if="showReport && homeReport" class="card report-card">
+      <div class="head">
+        <b>📊 Сводка по дому</b>
+        <span v-if="homeReport.power_w !== null" class="badge">⚡ {{ homeReport.power_w }} Вт</span>
+      </div>
+      <div class="small">{{ homeReport.text }}</div>
+    </div>
+
+    <form v-if="capturingRoom !== null" class="card quick-bar" @submit.prevent="saveCapturedScene">
+      <b>📸 Сохранить текущее состояние {{ capturingRoom ? `комнаты «${capturingRoom}»` : "дома" }} как сцену</b>
+      <div class="quick-row">
+        <input v-model="captureName" placeholder="Название сцены (Кино)" required />
+        <input v-model="capturePhrase" placeholder="Голосовая фраза запуска" />
+        <button class="small primary">Сохранить</button>
+        <button type="button" class="small" @click="capturingRoom = null">Отмена</button>
+      </div>
+    </form>
     <div v-if="!state.home && !state.homeError" class="empty">Загружаю устройства…</div>
 
     <template v-if="state.home">
@@ -229,6 +332,9 @@ function submit() {
                 </span>
               </div>
               <button v-if="r.lightsOn.length > 1" class="small quiet" @click="lightsOff(r.lightsOn)">Выключить свет</button>
+              <button v-if="state.role === 'owner' && r.tiles.length" class="small quiet" title="Запомнить состояние комнаты как сцену" @click="startCapture(r.name)">
+                📸 В сцену
+              </button>
             </header>
             <div class="grid">
               <DeviceTile v-for="i in r.tiles" :key="i.entity_id" :item="i" />
@@ -253,6 +359,10 @@ function submit() {
 h3, h4 { margin: 0; }
 .card { display: flex; flex-direction: column; gap: 8px; }
 .err { color: var(--danger); cursor: pointer; }
+.ok-note { color: var(--ok); cursor: pointer; border-color: color-mix(in srgb, var(--ok) 35%, var(--line)); }
+.quick-bar, .report-card { border-color: color-mix(in srgb, var(--accent) 40%, var(--line)); }
+.quick-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.quick-row input { flex: 1 1 180px; min-width: 140px; }
 .pre { white-space: pre-wrap; }
 .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .actions button.on { border-color: var(--accent); color: var(--accent); }

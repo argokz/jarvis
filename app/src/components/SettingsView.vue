@@ -2,7 +2,7 @@
 import { reactive, ref } from "vue";
 import { Api } from "../lib/api";
 import { desktop } from "../lib/desktop";
-import { adoptLocal, connect, newSession, setTheme, signOut, state, updateConn } from "../lib/state";
+import { adoptLocal, connect, newSession, setStealthNotify, setTheme, signOut, state, updateConn } from "../lib/state";
 import type { ThemeMode } from "../lib/tokens";
 import AccessView from "./AccessView.vue";
 import CodeSettings from "./CodeSettings.vue";
@@ -70,6 +70,14 @@ async function reset() {
           <span>{{ t.label }}</span>
         </button>
       </div>
+      <label class="stealth-row">
+        <input
+          type="checkbox"
+          :checked="state.stealthNotify"
+          @change="setStealthNotify(($event.target as HTMLInputElement).checked)"
+        />
+        <span>Не разворачивать окно поверх экрана на будильник и подтверждение (показывать системное уведомление)</span>
+      </label>
     </div>
 
     <div v-if="!props.tokenOnly && state.role !== 'owner' && state.role !== 'guest'" class="card form">
@@ -124,6 +132,7 @@ async function reset() {
 .form { display: flex; flex-direction: column; gap: 12px; }
 p { margin: 0; }
 label { display: flex; flex-direction: column; gap: 5px; font-size: 13px; color: var(--muted); }
+label.stealth-row { flex-direction: row; align-items: center; gap: 10px; cursor: pointer; color: var(--text); padding-top: 2px; }
 ul { padding-left: 18px; margin: 6px 0 0; display: flex; flex-direction: column; gap: 4px; }
 code { font-size: 12px; padding: 1px 5px; border-radius: 5px; background: var(--surface-2); }
 .theme-seg {

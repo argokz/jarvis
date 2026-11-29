@@ -1,18 +1,59 @@
 <script setup lang="ts">
-import { computed, onMounted } from "vue";
+import { computed, onMounted, ref } from "vue";
 import type { Feature } from "../lib/api";
 import type { Service } from "../lib/desktop";
 import { seconds, STATE_NAMES, usd } from "../lib/format";
 import {
-  checkSpeech, refreshDesktop, refreshSpending, refreshStatus, refreshTimings, serviceAction, setAutostart, state, tryPhrase,
+  api, checkSpeech, refreshDesktop, refreshPcTelemetry, refreshSpending, refreshStatus, refreshTimings, serviceAction, setAutostart, state, tryPhrase,
 } from "../lib/state";
 import Icon from "./Icon.vue";
+
+const confirmSleep = ref(false);
+const pcNote = ref("");
+const digestNote = ref("");
+const savingDigest = ref(false);
+
+async function saveDailyDigest() {
+  savingDigest.value = true;
+  digestNote.value = "";
+  try {
+    const r = await api.memoryDigest();
+    digestNote.value = `📝 Сохранено в ${r.file} (${r.turns} обращ.)`;
+  } catch (e) {
+    digestNote.value = `❌ ${e instanceof Error ? e.message : e}`;
+  } finally {
+    savingDigest.value = false;
+  }
+}
 
 function refresh() {
   void refreshStatus();
   void refreshTimings();
   void refreshSpending(14);
+  void refreshPcTelemetry();
   void refreshDesktop();
+}
+
+async function switchSink(sinkId: string) {
+  pcNote.value = "";
+  try {
+    await api.pcSetSink(sinkId);
+    await refreshPcTelemetry();
+    pcNote.value = "✅ Аудиовыход переключён";
+  } catch (e) {
+    pcNote.value = `❌ ${e instanceof Error ? e.message : e}`;
+  }
+}
+
+async function runPcPower(action: "lock" | "suspend") {
+  confirmSleep.value = false;
+  pcNote.value = "";
+  try {
+    const r = await api.pcPower(action);
+    pcNote.value = `✅ ${r.text}`;
+  } catch (e) {
+    pcNote.value = `❌ ${e instanceof Error ? e.message : e}`;
+  }
 }
 onMounted(refresh);
 
@@ -89,8 +130,12 @@ function toggle(s: Service) {
           <button class="small" :disabled="state.checkingSpeech" @click="checkSpeech">
             {{ state.checkingSpeech ? "Проверяю…" : "Проверить синтез и распознавание" }}
           </button>
+          <button class="small" :disabled="savingDigest" @click="saveDailyDigest">
+            {{ savingDigest ? "Записываю…" : "📝 Итоги дня в журнал" }}
+          </button>
         </div>
         <div v-if="check" class="small check-res" role="status">{{ check }}</div>
+        <div v-if="digestNote" class="small check-res" role="status">{{ digestNote }}</div>
       </div>
 
       <div v-if="state.timings && state.timings.count > 0" class="card">
@@ -147,8 +192,57 @@ function toggle(s: Service) {
         </div>
       </div>
 
-      <div v-if="state.services.length || state.autostart !== null" class="card">
-        <b>Этот компьютер</b>
+      <div v-if="state.services.length || state.autostart !== null || state.pcTelemetry?.enabled" class="card">
+        <div class="title">
+          <b>Этот компьютер</b>
+          <div class="pc-badges">
+            <span v-if="state.pcTelemetry?.mic_busy" class="badge setup" :title="state.pcTelemetry.mic_apps?.join(', ')">🎙 микрофон занят</span>
+            <span v-if="state.pcTelemetry?.camera_busy" class="badge setup">📷 камера занята</span>
+          </div>
+        </div>
+
+        <div v-if="state.pcTelemetry?.enabled" class="timings-grid">
+          <div class="t-box">
+            <span class="small muted">CPU</span>
+            <b>{{ state.pcTelemetry.cpu_pct ?? 0 }}%</b>
+          </div>
+          <div class="t-box">
+            <span class="small muted">ОЗУ</span>
+            <b>{{ state.pcTelemetry.ram_used_gb }}/{{ state.pcTelemetry.ram_total_gb }} ГБ</b>
+          </div>
+          <div class="t-box">
+            <span class="small muted">Диск (своб.)</span>
+            <b>{{ state.pcTelemetry.disk_free_gb }} ГБ</b>
+          </div>
+          <div class="t-box">
+            <span class="small muted">Температура</span>
+            <b>{{ state.pcTelemetry.temp_c != null ? `${state.pcTelemetry.temp_c}°C` : "—" }}</b>
+          </div>
+        </div>
+
+        <div v-if="state.pcTelemetry?.sinks?.length" class="sink-row">
+          <span class="small muted">Аудиовыход:</span>
+          <select
+            class="sink-select"
+            :value="state.pcTelemetry.sinks.find((s) => s.default)?.id ?? state.pcTelemetry.sinks[0]?.id"
+            @change="switchSink(($event.target as HTMLSelectElement).value)"
+          >
+            <option v-for="sk in state.pcTelemetry.sinks" :key="sk.id" :value="sk.id">
+              {{ sk.name }}{{ sk.default ? " (по умолчанию)" : "" }}
+            </option>
+          </select>
+        </div>
+
+        <div v-if="state.pcTelemetry?.enabled" class="actions">
+          <button class="small" @click="runPcPower('lock')">🔒 Заблокировать экран</button>
+          <template v-if="confirmSleep">
+            <button class="small danger" @click="runPcPower('suspend')">Усыпить ПК?</button>
+            <button class="small" @click="confirmSleep = false">Отмена</button>
+          </template>
+          <button v-else class="small" @click="confirmSleep = true">🌙 Режим сна</button>
+        </div>
+        <div v-if="pcNote" class="small check-res" role="status">{{ pcNote }}</div>
+
         <label v-if="state.autostart !== null" class="row">
           <input type="checkbox" :checked="state.autostart" @change="setAutostart(!state.autostart)" />
           <span class="small">Запускать окно при входе в систему (в трее)</span>
@@ -262,6 +356,12 @@ h3 { margin: 0; }
 .try { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .try-btn { text-align: left; justify-content: flex-start; border-radius: 999px; padding: 6px 12px; }
 .row { display: flex; align-items: center; gap: 10px; cursor: pointer; min-height: 38px; }
+.pc-badges { display: flex; gap: 6px; flex-wrap: wrap; }
+.sink-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.sink-select {
+  flex: 1 1 180px; font: inherit; font-size: 13px; color: inherit;
+  background: var(--surface-2); border: 1px solid var(--line); border-radius: 10px; padding: 6px 10px; min-height: 34px;
+}
 .svc { display: flex; align-items: center; gap: 10px; padding-top: 8px; border-top: 1px solid var(--line); }
 .svc .what { flex: 1; min-width: 0; }
 .lamp { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); flex: none; }

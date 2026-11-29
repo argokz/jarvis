@@ -109,12 +109,13 @@ export function describe(j: Pick<JournalEvent, "kind" | "name" | "text">, device
   const by = typeof p.by === "string" && p.by !== "владелец" ? ` (${p.by})` : "";
 
   if (j.kind === "alert") {
-    if (j.name.startsWith("webhook:")) {
+    if (j.name.startsWith("webhook:") || j.name.startsWith("rule:")) {
       const prio = Number(p.priority ?? 4);
+      const isRule = j.name.startsWith("rule:");
       return {
-        icon: prio >= 5 ? "🚨" : "📡",
-        title: str(p.message) || `Событие дома: ${j.name.slice(8)}`,
-        detail: p.scenario ? `сценарий: ${str(p.scenario)}` : "вебхук Home Assistant",
+        icon: prio >= 5 ? "🚨" : isRule ? "🚪" : "📡",
+        title: str(p.message) || `Событие дома: ${j.name.split(":")[1] ?? ""}`,
+        detail: p.scenario ? `сценарий: ${str(p.scenario)}` : isRule ? "сторож дома" : "вебхук Home Assistant",
         area: "home",
         bad: prio >= 5,
       };
@@ -139,6 +140,10 @@ export function describe(j: Pick<JournalEvent, "kind" | "name" | "text">, device
     }
     case "home_say":
       return { icon: "🔊", title: `Сказать на колонке: «${str(p.text, 80)}»`, detail: device() + by, area: "home" };
+    case "home_broadcast":
+      return { icon: "📢", title: `Объявление дома: «${str(p.text, 80)}»`, detail: by.trim(), area: "home" };
+    case "home_undo":
+      return { icon: "↩️", title: `Отмена команды: ${str(p.name)}`, detail: by.trim(), area: "home" };
     case "home_remote":
       return { icon: "📺", title: `${device()} — кнопка ${str(p.command)}`, detail: `пульт ТВ${by}`, area: "home" };
     case "home_tv_app":
@@ -177,6 +182,14 @@ export function describe(j: Pick<JournalEvent, "kind" | "name" | "text">, device
       return { icon: "🌐", title: "Открыть сайт", detail: str(p.url), area: "pc" };
     case "pc_notify":
       return { icon: "💬", title: `Уведомление: ${str(p.text)}`, detail: "", area: "pc" };
+    case "pc_audio_output":
+      return { icon: "🎧", title: `Аудиовыход переключён (${str(p.sink_id)})`, detail: "", area: "pc" };
+    case "pc_power":
+      return { icon: "🔒", title: p.action === "suspend" ? "Компьютер переведён в сон" : "Экран компьютера заблокирован", detail: "", area: "pc" };
+    case "mode_set":
+      return { icon: "🎛️", title: `Режим работы: ${{ normal: "Обычный", focus: "Работаю", guests: "Гости", night: "Ночь" }[String(p.mode)] ?? str(p.mode)}`, detail: "", area: "agent" };
+    case "memory_digest":
+      return { icon: "📝", title: "Записаны итоги дня в журнал", detail: str(p.file), area: "agent" };
     case "print_file":
       return { icon: "🖨", title: "Печать", detail: shortPath(str(p.path ?? p.file, 300)), area: "pc" };
     case "screen_look":

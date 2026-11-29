@@ -1,7 +1,7 @@
 import { reactive } from "vue";
 import {
-  Api, ApiError, type ChatAttachment, type CodeRun, type CodeStatus, type CodeStep, type Confirmation, type JournalEvent, type ShipMode,
-  type Message, type Project, type Scenario, type Scheduled, type SpendingReport,
+  Api, ApiError, type AssistantMode, type ChatAttachment, type CodeRun, type CodeStatus, type CodeStep, type Confirmation,
+  type JournalEvent, type Message, type PcTelemetry, type Project, type Scenario, type Scheduled, type ShipMode, type SpendingReport,
   type FlowStep, type HomeAction, type HomeItem, type HomeOverview, type Role, type SpeechCheck, type StatusReport,
   type Try, type VoiceTimings,
 } from "./api";
@@ -24,6 +24,7 @@ export type VoicePhase = "idle" | "recording" | "thinking" | "speaking";
 export type Tab = "chat" | "features" | "home" | "tasks" | "scenarios" | "projects" | "settings";
 
 const FAST_KEY = "jarvis.fast";
+const STEALTH_KEY = "jarvis.stealth_notify";
 const ROLE_KEY = "jarvis.role";
 /** Роль с прошлого запуска: чтобы жилец не видел на миг интерфейс владельца, пока ядро не ответило. */
 function loadRole(): Role | "guest" {
@@ -49,10 +50,35 @@ function loadFast(): boolean {
     return false;
   }
 }
+function loadStealth(): boolean {
+  try {
+    return localStorage.getItem(STEALTH_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function alertDesktop(title: string, body: string): void {
+  if (!state.stealthNotify) {
+    void desktop.showWindow();
+    return;
+  }
+  if (typeof Notification !== "undefined" && Notification.permission === "granted") {
+    try {
+      new Notification(title, { body });
+      return;
+    } catch {
+      /* fallback ниже */
+    }
+  }
+  void desktop.showWindow();
+}
 
 export const state = reactive({
   conn: loadConn() as Conn,
   theme: loadTheme() as ThemeMode,
+  mode: "normal" as AssistantMode,
+  stealthNotify: loadStealth(),
   tab: "chat" as Tab,
   // кто подключён: владелец, жилец, простой профиль; guest — токена нет или его не приняли: экран входа
   role: loadRole() as Role | "guest",
@@ -62,6 +88,7 @@ export const state = reactive({
   report: null as StatusReport | null,
   timings: null as VoiceTimings | null,
   spending: null as SpendingReport | null,
+  pcTelemetry: null as PcTelemetry | null,
   speechCheck: null as SpeechCheck | null,
   checkingSpeech: false,
   services: [] as Service[],
@@ -146,7 +173,7 @@ function handleEvent(e: any): void {
     else if (e.phase === "delta") state.stream = { ...state.stream, active: true, text: String(e.text ?? "") };
     else if (e.phase === "done") state.stream = { active: false, text: "", tool: "" };
   } else if (e.type === "confirm") {
-    void desktop.showWindow(); // окно могло быть свёрнуто в трей, а вопрос ждёт ответа
+    alertDesktop("Jarvis: нужно подтверждение", String(e.title ?? ""));
     const { type: _t, ...c } = e;
     state.confirmations = [...state.confirmations.filter((x) => x.id !== c.id), c as Confirmation];
   } else if (e.type === "confirm_resolved") {
@@ -155,6 +182,8 @@ function handleEvent(e: any): void {
     // живые состояния: ядро пересылает изменения из Home Assistant
     if (e.reload || !state.home || !applyItem(state.home.items, e.item as HomeItem)) refreshHomeSoon();
     else if (e.item) settle((e.item as HomeItem).entity_id); // дом подтвердил — команда больше не «ждёт»
+  } else if (e.type === "mode") {
+    state.mode = (e.mode as AssistantMode) || "normal";
   } else if (e.type === "voice") {
     state.avatar = avatarReduce(state.avatar, e, Date.now());
   } else if (e.type === "health") {
@@ -174,7 +203,7 @@ function handleEvent(e: any): void {
   } else if (e.type === "code_check") {
     state.checks = { ...state.checks, [e.project]: { ok: !!e.ok, tail: String(e.tail ?? "") } };
   } else if (e.type === "alert") {
-    if (e.state === "ringing") void desktop.showWindow();
+    if (e.state === "ringing") alertDesktop("Jarvis", String(e.text ?? "Сработал сигнал"));
     void refreshSchedule(); // сработало, выключили или отложили — список изменился
   }
 }
@@ -378,6 +407,25 @@ export async function refreshAll(): Promise<void> {
 export async function refreshStatus(): Promise<void> {
   const report = await guard(() => api.status());
   if (report) state.report = report;
+  if (state.role === "owner") {
+    try {
+      const m = await api.mode();
+      state.mode = m.mode;
+    } catch {
+      /* старое ядро без /mode */
+    }
+  }
+}
+
+export async function switchMode(mode: AssistantMode): Promise<void> {
+  const prev = state.mode;
+  state.mode = mode;
+  try {
+    await api.setMode(mode);
+  } catch (e) {
+    state.mode = prev;
+    state.error = e instanceof Error ? e.message : String(e);
+  }
 }
 
 export async function refreshTimings(): Promise<void> {
@@ -396,10 +444,34 @@ export async function refreshSpending(days = 14): Promise<void> {
   }
 }
 
+export async function refreshPcTelemetry(): Promise<void> {
+  try {
+    state.pcTelemetry = await api.pcTelemetry();
+  } catch {
+    /* телеметрия — дополнение к сводке */
+  }
+}
+
 export function setTheme(mode: ThemeMode): void {
   state.theme = mode;
   saveTheme(mode);
   if (typeof document !== "undefined") applyTheme(document.documentElement, mode);
+}
+
+export async function setStealthNotify(on: boolean): Promise<void> {
+  if (on && typeof Notification !== "undefined" && Notification.permission === "default") {
+    try {
+      await Notification.requestPermission();
+    } catch {
+      /* браузер без разрешений */
+    }
+  }
+  state.stealthNotify = on;
+  try {
+    localStorage.setItem(STEALTH_KEY, on ? "1" : "0");
+  } catch {
+    /* не критично */
+  }
 }
 
 /** Синтез фразы и её распознавание обратно — проверка обоих серверов речи без микрофона. */

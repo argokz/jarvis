@@ -1073,6 +1073,11 @@ describe("light theme and markdown", () => {
     expect(
       describeEntry({ kind: "alert", name: "webhook:leak", text: '{"message":"Протечка!","priority":5}' }).title,
     ).toBe("Протечка!");
+    expect(
+      describeEntry({ kind: "alert", name: "rule:open_too_long", text: '{"message":"Открыто уже 15 мин: Входная дверь.","priority":4}' }).detail,
+    ).toBe("сторож дома");
     expect(describeEntry({ kind: "tool", name: "scenario_delete", text: '{"name":"Кино"}' }).title).toBe("Удалён сценарий: Кино");
+    expect(describeEntry({ kind: "tool", name: "mode_set", text: '{"mode":"focus"}' }).title).toBe("Режим работы: Работаю");
+    expect(describeEntry({ kind: "tool", name: "home_broadcast", text: '{"text":"Всем к столу!"}' }).title).toBe("Объявление дома: «Всем к столу!»");
   });
 });

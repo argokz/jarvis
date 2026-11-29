@@ -20,7 +20,8 @@ import { settle } from "./lib/avatar";
 import { desktop } from "./lib/desktop";
 import { usd } from "./lib/format";
 import { splitTabs } from "./lib/nav";
-import { adoptLocal, connect, scheduleAction, setTheme, state, type Tab } from "./lib/state";
+import type { AssistantMode } from "./lib/api";
+import { adoptLocal, connect, scheduleAction, setTheme, state, switchMode, type Tab } from "./lib/state";
 import type { ThemeMode } from "./lib/tokens";
 
 const ALL_TABS: { id: Tab; label: string; icon: IconName }[] = [
@@ -63,6 +64,18 @@ const THEME_ICON: Record<ThemeMode, IconName> = { dark: "moon", light: "sun", au
 function cycleTheme() {
   const next = THEME_ORDER[(THEME_ORDER.indexOf(state.theme) + 1) % THEME_ORDER.length];
   setTheme(next);
+}
+
+const MODE_ORDER: AssistantMode[] = ["normal", "focus", "guests", "night"];
+const MODE_META: Record<AssistantMode, { icon: string; short: string; hint: string }> = {
+  normal: { icon: "🟢", short: "Обычный", hint: "Режим: Обычный (нажмите, чтобы сменить)" },
+  focus: { icon: "🎯", short: "Работаю", hint: "Режим: Работаю — тихо и без push (кроме тревог)" },
+  guests: { icon: "👥", short: "Гости", hint: "Режим: Гости — без чтения личных дел вслух" },
+  night: { icon: "🌙", short: "Ночь", hint: "Режим: Ночь — голос молчит, будильники звенят" },
+};
+function cycleMode() {
+  const next = MODE_ORDER[(MODE_ORDER.indexOf(state.mode) + 1) % MODE_ORDER.length];
+  void switchMode(next);
 }
 
 const assistantName = computed(() => state.report?.name || state.assistant || "Jarvis");
@@ -151,13 +164,22 @@ onBeforeUnmount(() => {
       </div>
 
       <div class="side-foot">
-        <div v-if="state.role === 'owner' && state.report" class="spend small muted" title="Расход моделей за сегодня">
-          Сегодня: <b>{{ usd(state.report.spent_today.usd) }}</b>
-        </div>
-        <button type="button" class="ghost theme-btn" :title="THEME_LABEL[state.theme]" :aria-label="THEME_LABEL[state.theme]" @click="cycleTheme">
-          <Icon :name="THEME_ICON[state.theme]" :size="17" />
-          <span class="small">{{ { dark: "Тёмная", light: "Светлая", auto: "Авто" }[state.theme] }}</span>
+        <button
+          v-if="state.role === 'owner'" type="button" class="ghost mode-btn" :title="MODE_META[state.mode].hint"
+          @click="cycleMode"
+        >
+          <span>{{ MODE_META[state.mode].icon }}</span>
+          <span class="small">{{ MODE_META[state.mode].short }}</span>
         </button>
+        <div class="side-sub">
+          <div v-if="state.role === 'owner' && state.report" class="spend small muted" title="Расход моделей за сегодня">
+            <b>{{ usd(state.report.spent_today.usd) }}</b>
+          </div>
+          <button type="button" class="ghost theme-btn" :title="THEME_LABEL[state.theme]" :aria-label="THEME_LABEL[state.theme]" @click="cycleTheme">
+            <Icon :name="THEME_ICON[state.theme]" :size="16" />
+            <span class="small">{{ { dark: "Тёмная", light: "Светлая", auto: "Авто" }[state.theme] }}</span>
+          </button>
+        </div>
       </div>
     </nav>
 
@@ -174,6 +196,12 @@ onBeforeUnmount(() => {
           <span class="desktop-only">{{ ALL_TABS.find((t) => t.id === state.tab)?.label }}</span>
           <span v-if="state.role === 'resident' && state.user" class="who"> · {{ state.user }}</span>
         </strong>
+        <button
+          v-if="state.role === 'owner'" type="button" class="ghost icon-only mobile-only"
+          :title="MODE_META[state.mode].hint" @click="cycleMode"
+        >
+          {{ MODE_META[state.mode].icon }}
+        </button>
         <button
           type="button" class="ghost icon-only mobile-only" :title="THEME_LABEL[state.theme]"
           :aria-label="THEME_LABEL[state.theme]" @click="cycleTheme"
@@ -410,14 +438,20 @@ main > :deep(*:not(.home):not(.cols)) { width: 100%; max-width: 860px; margin-le
 
   .side-foot {
     display: flex;
-    align-items: center;
-    justify-content: space-between;
+    flex-direction: column;
+    align-items: stretch;
     gap: 6px;
     margin-top: auto;
     padding: 10px 6px 0;
     border-top: 1px solid var(--line);
   }
+  .side-sub { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 0 2px; }
+  .mode-btn {
+    justify-content: flex-start; gap: 8px; min-height: 34px; padding: 5px 10px;
+    border-radius: 9px; background: color-mix(in srgb, var(--surface-2) 55%, transparent);
+    border: 1px solid var(--line);
+  }
   .spend b { color: var(--text); font-weight: 600; }
-  .theme-btn { padding: 6px 9px; min-height: 34px; border-radius: 9px; color: var(--muted); }
+  .theme-btn { padding: 5px 9px; min-height: 32px; border-radius: 9px; color: var(--muted); }
 }
 </style>
