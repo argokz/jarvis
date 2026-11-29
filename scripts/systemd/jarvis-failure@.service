@@ -1,0 +1,9 @@
+# Сообщение в Telegram и push, когда служба Jarvis упала и systemd перестал её поднимать.
+# Ставится так: cp scripts/systemd/jarvis-failure@.service ~/.config/systemd/user/
+[Unit]
+Description=Jarvis: сообщить о падении %i
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/projects/jarvis
+ExecStart=%h/projects/jarvis/.venv/bin/python -m jarvis.failure %i

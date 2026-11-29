@@ -1,0 +1,101 @@
+#!/usr/bin/python3 -I
+"""Обёртка над Claude Code CLI для запусков правки кода (coderun передаёт её SDK как cli_path).
+
+Зачем она нужна: SDK отдаёт CLI весь os.environ ядра, а туда config.py загрузил .env со всеми ключами.
+options.env умеет только перекрыть значение, но не удалить ключ. Поэтому обёртка:
+
+- оставляет из окружения только то, что совпало с KEEP. HASS_TOKEN, TELEGRAM_BOT_TOKEN, GITHUB_TOKEN,
+  NOTION_TOKEN, JARVIS_API_TOKEN, SSH_AUTH_SOCK, DBUS_SESSION_BUS_ADDRESS, DISPLAY и прочее сюда не попадают;
+- пишет свой pid в $JARVIS_RUN_DIR/cli.pid и делает os.setsid(): CLI и его дочерние Bash живут в одной
+  группе процессов, и отмена гасит их всех через killpg;
+- заменяет себя на CLI из $JARVIS_CLAUDE_BIN (bundled-копия из claude_agent_sdk, версия как у пробы).
+
+Чего-то не хватает — не запускаемся вовсе (код выхода 2): CLI с полным окружением хуже, чем никакого.
+Запускается системным python3 с -I, поэтому не импортирует ничего из проекта и не читает PYTHON*-переменные.
+"""
+import os
+import re
+import sys
+
+KEEP = re.compile(
+    r"PATH|LANG|LC_[A-Z]+|TERM|HOME|TMPDIR|XDG_CACHE_HOME|npm_config_cache"
+    r"|PYTHONPATH|PYTHONDONTWRITEBYTECODE|PYTHONPYCACHEPREFIX|PYTEST_ADDOPTS"
+    r"|ANTHROPIC_API_KEY|CLAUDE_[A-Z0-9_]+|BASH_(DEFAULT|MAX)_TIMEOUT_MS|DISABLE_AUTOUPDATER|JARVIS_RUN_DIR"
+)
+PID_FILE = "cli.pid"
+FAIL = 2
+
+
+def fail(reason):
+    """Отказ запускать CLI: причина — в stderr, ядро покажет её в ошибке запуска."""
+    print(f"code-cli: {reason}", file=sys.stderr)
+    sys.exit(FAIL)
+
+
+def clean_env(environ):
+    """Только разрешённые переменные; всё прочее (ключи, сокеты агентов, сессия рабочего стола) удаляется."""
+    return {k: v for k, v in environ.items() if KEEP.fullmatch(k)}
+
+
+def claude_bin(environ):
+    """Путь к CLI: обязательно абсолютный, к существующему исполняемому файлу — PATH не участвует."""
+    path = environ.get("JARVIS_CLAUDE_BIN", "")
+    if not path:
+        fail("не задан JARVIS_CLAUDE_BIN")
+    if not os.path.isabs(path):
+        fail(f"JARVIS_CLAUDE_BIN должен быть абсолютным путём: {path}")
+    if not os.path.isfile(path) or not os.access(path, os.X_OK):
+        fail(f"JARVIS_CLAUDE_BIN — не исполняемый файл: {path}")
+    return path
+
+
+def run_dir(environ):
+    """Папка запуска: туда пишется cli.pid."""
+    path = environ.get("JARVIS_RUN_DIR", "")
+    if not path:
+        fail("не задан JARVIS_RUN_DIR")
+    if not os.path.isabs(path) or not os.path.isdir(path):
+        fail(f"JARVIS_RUN_DIR — не папка: {path}")
+    return path
+
+
+def write_pid(folder):
+    """pid во временный файл и переименование поверх cli.pid.
+
+    Bash агента может писать в папку запуска и оставить там cli.pid ссылкой на чужой файл: переименование
+    заменяет саму ссылку, а O_EXCL|O_NOFOLLOW не даёт пройти по подложенной ссылке на временный файл.
+    """
+    target = os.path.join(folder, PID_FILE)
+    tmp = f"{target}.{os.getpid()}.tmp"
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(f"{os.getpid()}\n")
+        os.replace(tmp, target)
+    except OSError as e:
+        fail(f"не записать {target}: {e}")
+
+
+def new_session():
+    """Своя сессия и группа процессов. Уже лидер сессии — значит, она и так своя."""
+    try:
+        os.setsid()
+    except OSError as e:
+        if os.getsid(0) != os.getpid():
+            fail(f"не выделить сессию: {e}")
+
+
+def main():
+    binary = claude_bin(os.environ)
+    folder = run_dir(os.environ)
+    env = clean_env(os.environ)
+    write_pid(folder)
+    new_session()
+    try:
+        os.execve(binary, [binary, *sys.argv[1:]], env)
+    except OSError as e:
+        fail(f"не запустить {binary}: {e}")
+
+
+if __name__ == "__main__":
+    main()
