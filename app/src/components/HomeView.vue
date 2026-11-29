@@ -1,8 +1,7 @@
 <script setup lang="ts">
 /**
- * Вкладка «Дом». Сверху — итоги и сценарии, ниже полоса «Сейчас · Все · комнаты».
+ * Вкладка «Дом». Сверху — итоги и сценарии, быстрый поиск, ниже полоса «Сейчас · Все · комнаты».
  * «Сейчас» показывает только включённое и то, что не на связи; «Все» — дом по комнатам.
- * Сетка сама занимает ширину экрана: две колонки на телефоне, комнаты колонками на мониторе.
  */
 import { computed, onMounted, reactive, ref, watch } from "vue";
 import type { HomeItem } from "../lib/api";
@@ -11,6 +10,7 @@ import { groupHome, iconOf, layoutRooms, nowView, type PillKind, pillOf, quiet, 
 import { flowAnswer, flowClose, flowOpen, homeAct, homeReload, refreshHome, refreshScenarios, state } from "../lib/state";
 import DeviceTile from "./DeviceTile.vue";
 import HomeSummary from "./HomeSummary.vue";
+import Icon from "./Icon.vue";
 import NowView from "./NowView.vue";
 
 onMounted(() => {
@@ -18,8 +18,10 @@ onMounted(() => {
   void refreshScenarios();
 });
 
-const NOW = "\u0000now"; // не имя комнаты: комнаты называет владелец
+const NOW = "\u0000now";
 const ALL = "";
+const NONE = "\u0000none";
+const tab = (name: string) => name || NONE;
 const VIEW_KEY = "jarvis.home.view";
 function remembered(): string {
   try {
@@ -30,39 +32,65 @@ function remembered(): string {
 }
 
 const showSecondary = ref(false);
-const adding = ref(false); // блок «Новые устройства» раскрыт
-const only = ref<PillKind | "">(""); // нажатый итог: показываем только то, что в него вошло
-const room = ref(remembered()); // «Сейчас», все комнаты или одна комната
+const adding = ref(false);
+const query = ref("");
+const only = ref<PillKind | "">("");
+const room = ref(remembered());
+
+const matchesQuery = (i: HomeItem, q: string): boolean => {
+  const hay = [i.name, i.area, i.device, ...(i.aliases ?? [])].join(" ").toLowerCase();
+  return hay.includes(q);
+};
+
 const rooms = computed(() => {
   const items = state.home?.items ?? [];
-  const shown = only.value ? quiet(items).filter((i) => pillOf(i) === only.value) : items;
-  return layoutRooms(groupHome(shown, showSecondary.value));
+  const q = query.value.trim().toLowerCase();
+  const base = only.value ? quiet(items).filter((i) => pillOf(i) === only.value) : items;
+  const shown = q ? base.filter((i) => matchesQuery(i, q)) : base;
+  return layoutRooms(groupHome(shown, showSecondary.value || !!q));
 });
-const visible = computed(() => (room.value === ALL ? rooms.value : rooms.value.filter((r) => r.name === room.value)));
+const visible = computed(() => {
+  if (query.value.trim()) return rooms.value;
+  return room.value === ALL ? rooms.value : rooms.value.filter((r) => tab(r.name) === room.value);
+});
 const hidden = computed(() => (state.home?.items ?? []).filter((i) => i.secondary).length);
 const busyNow = computed(() => {
   const now = nowView(state.home?.items ?? []);
   return now.active.length + now.offline.length + now.busy.length;
 });
+
 function show(view: string) {
   room.value = view;
+  query.value = "";
   if (view === NOW || view === ALL) {
     try {
-      localStorage.setItem(VIEW_KEY, view === ALL ? "all" : "now"); // с чего открывать вкладку в следующий раз
+      localStorage.setItem(VIEW_KEY, view === ALL ? "all" : "now");
     } catch {
       /* не критично */
     }
   }
 }
 watch(only, (kind) => {
-  if (kind && room.value === NOW) room.value = ALL; // итог фильтрует дом по комнатам
+  if (kind && room.value === NOW) room.value = ALL;
 });
+
+const opened = computed(() => state.home?.items.find((i) => i.entity_id === state.sheet));
+watch(
+  () => [opened.value?.entity_id, opened.value?.area] as const,
+  ([id, area], [wasId, wasArea]) => {
+    if (id && id === wasId && area !== undefined && wasArea !== undefined && area !== wasArea && room.value === tab(wasArea)) {
+      room.value = tab(area);
+    }
+  },
+);
 watch(rooms, (list) => {
-  if (room.value !== NOW && room.value !== ALL && !list.some((r) => r.name === room.value)) room.value = ALL;
+  if (!query.value.trim() && room.value !== NOW && room.value !== ALL && !list.some((r) => tab(r.name) === room.value)) {
+    room.value = ALL;
+  }
 });
 const lightsOff = (list: HomeItem[]) => list.forEach((i) => void homeAct(i, "off"));
 
-// --- мастер добавления: ответы на текущий шаг сбрасываются, когда приходит следующий ---
+// --- мастер добавления ---
 const answers = reactive<Record<string, unknown>>({});
 watch(
   () => state.flow,
@@ -75,7 +103,7 @@ function submit() {
   const data: Record<string, unknown> = {};
   for (const f of state.flow?.fields ?? []) {
     const v = answers[f.name];
-    if (v === "" || v === null || v === undefined) continue; // пустое необязательное поле не отправляем
+    if (v === "" || v === null || v === undefined) continue;
     data[f.name] = f.kind === "number" ? Number(v) : v;
   }
   void flowAnswer(data);
@@ -85,26 +113,42 @@ function submit() {
 <template>
   <div class="page scroll home">
     <div class="head">
-      <h3>Дом <span v-if="!state.homeFresh && state.home" class="badge">обновляю…</span></h3>
+      <div class="head-left">
+        <h3>Дом</h3>
+        <span v-if="!state.homeFresh && state.home" class="badge">обновляю…</span>
+      </div>
       <div class="actions">
-        <button class="small" :aria-expanded="adding" @click="adding = !adding">＋ Устройство</button>
-        <button class="small" aria-label="Обновить" @click="refreshHome">⟳</button>
+        <div v-if="state.home" class="search-box">
+          <Icon name="search" :size="15" />
+          <input v-model="query" placeholder="Поиск устройства…" aria-label="Поиск устройства" />
+          <button v-if="query" type="button" class="ghost clear-btn" aria-label="Очистить поиск" @click="query = ''">
+            <Icon name="close" :size="14" />
+          </button>
+        </div>
+        <button v-if="state.role === 'owner'" class="small" :class="{ on: adding }" :aria-expanded="adding" @click="adding = !adding">
+          <Icon name="plus" :size="15" />
+          <span>Устройство</span>
+        </button>
+        <button class="small icon-btn" aria-label="Обновить" title="Обновить" @click="refreshHome">
+          <Icon name="refresh" :size="16" />
+        </button>
       </div>
     </div>
+
     <div v-if="state.homeError" class="card err small" role="alert" @click="state.homeError = ''">{{ state.homeError }}</div>
     <div v-if="!state.home && !state.homeError" class="empty">Загружаю устройства…</div>
 
     <template v-if="state.home">
       <HomeSummary v-model="only" filterable />
 
-      <div class="strip" role="tablist" aria-label="Что показывать">
+      <div v-if="!query.trim()" class="strip" role="tablist" aria-label="Что показывать">
         <button class="pill" :class="{ active: room === NOW }" role="tab" :aria-selected="room === NOW" @click="show(NOW)">
           Сейчас <span v-if="busyNow" class="count">{{ busyNow }}</span>
         </button>
         <button class="pill" :class="{ active: room === ALL }" role="tab" :aria-selected="room === ALL" @click="show(ALL)">Все</button>
         <button
-          v-for="r in rooms" :key="r.name" class="pill" :class="{ active: room === r.name }"
-          role="tab" :aria-selected="room === r.name" @click="show(r.name)"
+          v-for="r in rooms" :key="tab(r.name)" class="pill" :class="{ active: room === tab(r.name) }"
+          role="tab" :aria-selected="room === tab(r.name)" @click="show(tab(r.name))"
         >
           {{ r.name || "Без комнаты" }}
         </button>
@@ -170,14 +214,20 @@ function submit() {
         </label>
       </div>
 
-      <NowView v-if="room === NOW" />
+      <NowView v-if="room === NOW && !query.trim()" />
       <template v-else>
-        <div v-if="!visible.length" class="empty">Устройств нет.</div>
+        <div v-if="!visible.length" class="empty">
+          {{ query.trim() ? `Ничего не найдено по запросу «${query.trim()}».` : "Устройств нет." }}
+        </div>
         <div class="board">
           <section v-for="r in visible" :key="r.name" class="room">
             <header>
               <h4>{{ r.name || "Без комнаты" }}</h4>
-              <span v-for="s in r.sensors" :key="s.entity_id" class="reading" :title="s.name">{{ iconOf(s) }} {{ reading(s) }}</span>
+              <div class="sensors">
+                <span v-for="s in r.sensors" :key="s.entity_id" class="reading" :title="s.name">
+                  {{ iconOf(s) }} {{ reading(s) }}
+                </span>
+              </div>
               <button v-if="r.lightsOn.length > 1" class="small quiet" @click="lightsOff(r.lightsOn)">Выключить свет</button>
             </header>
             <div class="grid">
@@ -197,41 +247,80 @@ function submit() {
 </template>
 
 <style scoped>
-.home { max-width: 1400px; width: 100%; margin: 0 auto; }
-.head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.home { max-width: 1440px; width: 100%; margin: 0 auto; }
+.head { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; }
+.head-left { display: flex; align-items: center; gap: 8px; }
 h3, h4 { margin: 0; }
 .card { display: flex; flex-direction: column; gap: 8px; }
 .err { color: var(--danger); cursor: pointer; }
 .pre { white-space: pre-wrap; }
-.actions { display: flex; flex-wrap: wrap; gap: 8px; }
-.check { display: flex; align-items: center; gap: 8px; min-height: 44px; cursor: pointer; }
-.check input { width: auto; }
-.line { display: flex; align-items: center; gap: 8px; padding-top: 6px; border-top: 1px solid var(--line); }
+.actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.actions button.on { border-color: var(--accent); color: var(--accent); }
+.icon-btn { min-width: 38px; padding: 8px; }
+
+.search-box {
+  display: flex; align-items: center; gap: 6px;
+  padding: 0 6px 0 11px; min-height: 38px;
+  background: var(--surface); border: 1px solid var(--line); border-radius: 999px;
+  color: var(--muted);
+  transition: border-color var(--motion), box-shadow var(--motion);
+}
+.search-box:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent);
+  color: var(--text);
+}
+.search-box input {
+  border: 0; background: transparent; padding: 6px 2px; width: 155px; font-size: 13.5px;
+  box-shadow: none !important;
+}
+.clear-btn { padding: 4px; min-width: 26px; min-height: 26px; border-radius: 50%; color: var(--muted); }
+
+.check { display: flex; align-items: center; gap: 10px; min-height: 44px; cursor: pointer; }
+.line { display: flex; align-items: center; gap: 8px; padding-top: 8px; border-top: 1px solid var(--line); }
 .what { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .flow { border-color: var(--accent); }
 .fields { display: flex; flex-direction: column; gap: 8px; }
-.fields label { display: flex; flex-direction: column; gap: 3px; }
-select { font: inherit; color: inherit; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; }
+.fields label { display: flex; flex-direction: column; gap: 4px; }
 
-/* полоса «Сейчас · Все · комнаты»: в одну строку, на узком экране прокручивается пальцем */
 .strip { display: flex; gap: 8px; overflow-x: auto; scrollbar-width: none; padding-bottom: 2px; flex: none; }
 .strip::-webkit-scrollbar { display: none; }
-.pill { border-radius: 999px; padding: 0 14px; min-height: 40px; font-size: 14px; white-space: nowrap; flex: none; }
-.pill.active { border-color: var(--accent); background: var(--surface-2); }
-.count { margin-left: 4px; color: var(--muted); }
+.pill { border-radius: 999px; padding: 0 15px; min-height: 38px; font-size: 13.5px; white-space: nowrap; flex: none; }
+.pill.active {
+  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  background: color-mix(in srgb, var(--accent) 14%, var(--surface-2));
+  color: var(--accent);
+  font-weight: 600;
+}
+.count {
+  margin-left: 2px; padding: 0 6px; border-radius: 999px; font-size: 11.5px;
+  background: color-mix(in srgb, var(--text) 10%, transparent); color: var(--text);
+}
 
-/* широкий экран: комнаты встают рядом колонками, а не растягиваются полосами с пустотой справа */
 .board { display: grid; grid-template-columns: 1fr; gap: 18px; align-items: start; }
-@media (min-width: 900px) { .board { grid-template-columns: repeat(auto-fill, minmax(380px, 1fr)); gap: 20px 28px; } }
-.room { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
-.room > header { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; margin-top: 6px; }
-.room h4 { font-size: 16px; margin-right: auto; }
-.reading { font-size: 13px; color: var(--muted); }
-.quiet { min-height: 36px; }
+@media (min-width: 900px) { .board { grid-template-columns: repeat(auto-fill, minmax(380px, 1fr)); gap: 20px 24px; } }
+.room {
+  display: flex; flex-direction: column; gap: 10px; min-width: 0;
+  padding: 14px; border-radius: calc(var(--radius) + 2px);
+  background: color-mix(in srgb, var(--surface) 42%, transparent);
+  border: 1px solid var(--line);
+}
+.room > header { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; }
+.room h4 { font-size: 15.5px; font-weight: 650; margin-right: auto; }
+.sensors { display: flex; flex-wrap: wrap; gap: 6px; }
+.reading {
+  font-size: 12.5px; color: var(--muted);
+  padding: 2px 8px; border-radius: 999px;
+  background: var(--surface); border: 1px solid var(--line);
+}
+.quiet { min-height: 32px; padding: 4px 10px; font-size: 12.5px; }
 
-/* сетка сама выбирает число колонок: 2 на телефоне, 3–4 на планшете */
-.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(156px, 1fr)); gap: 10px; }
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); gap: 10px; }
 @media (max-width: 359px) { .grid { grid-template-columns: 1fr; } }
-.fold > summary { cursor: pointer; min-height: 44px; display: flex; align-items: center; gap: 8px; color: var(--muted); }
-.fold[open] > summary { margin-bottom: 8px; }
+.fold {
+  border-top: 1px solid var(--line);
+  padding-top: 4px;
+}
+.fold > summary { cursor: pointer; min-height: 40px; display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 13.5px; font-weight: 500; }
+.fold[open] > summary { margin-bottom: 8px; color: var(--text); }
 </style>

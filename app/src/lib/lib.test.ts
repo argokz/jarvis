@@ -1,15 +1,32 @@
 import { describe, expect, it } from "vitest";
 import { defaultServer, forgetConn, saveConn, storedElsewhere, wsUrl } from "./config";
-import type { HomeItem } from "./api";
+import type { CodeRun, CodeStep, HomeItem } from "./api";
+import {
+  appendSteps, busyRun, CHECK_LIMIT, checkPending, costShare, costText, diffLines, driftAction, elapsed, expireChecks, fileNums,
+  flagText, lastSeq, needsDiff, pinOf, probeChecks, projectRuns, reasonText, runChip, safeUrl, seedRuns, settleConfirmation,
+  skippedText, staleRuns, STEP_RING, testsBadge, upsertRun,
+} from "./code";
 import { Desktop } from "./desktop";
+import { rms } from "./audio";
+import { Endpointer, Framer, FRAME, PASSIVE } from "./endpoint";
+import { COMMAND_WAIT_MS, FOLLOWUP_MS, HandsFree } from "./handsfree";
+import { errorText } from "./api";
+import { ASLEEP_MS, Reconnecting } from "./events";
+import { ErrorLog, humanize, toReport } from "./errors";
+import {
+  blinkAt, caption as avatarCaption, initial as avatarInitial, reduce as avatarReduce, settle as avatarSettle,
+  SUBTITLES_MS, subtitlesVisible,
+} from "./avatar";
 import { Gesture, levelAt, LONG_MS } from "./gesture";
+import { bareTool, describe as describeEntry, salvage } from "./journal";
+import { escCloses, wrapFocus } from "./sheet";
 import {
   applyItem, cacheable, commandName, deviceStep, fromCache, groupHome, iconOf, layoutRooms, levelOf, nowView, optimistic,
   pillOf,
   pills, quiet, reading, rollback, shortName, snapshot, stateText, tileState, tone,
 } from "./home";
 import { applyTokens, contrast, cssVars, tokens } from "./tokens";
-import { seconds, shortPath, usd } from "./format";
+import { channelName, seconds, shortPath, usd } from "./format";
 import { mergeMessages } from "./messages";
 import { concat, downsampleToInt16, int16ToFloat32 } from "./pcm";
 import { VoiceClient } from "./voice";
@@ -367,5 +384,695 @@ describe("tile gestures and layout", () => {
     expect(deviceStep(row({}), "on")).toEqual({ on: { name: "Лампа", area: "Зал" } });
     expect(deviceStep(row({ area: "" }), "off")).toEqual({ off: "Лампа" });
     expect([commandName("уютный свет!"), commandName("  «кино»  "), commandName("!!!")]).toEqual(["Уютный свет", "Кино", ""]);
+  });
+});
+
+
+describe("journal in plain words", () => {
+  const e = (kind: string, name: string, payload: unknown) => ({ kind, name, text: typeof payload === "string" ? payload : JSON.stringify(payload) });
+  const names = (id: string) => ({ "switch.spalnia_elka": "Ёлка" })[id] ?? id;
+  it("names devices and actions instead of showing JSON", () => {
+    expect(describeEntry(e("tool", "home_panel", { entity_id: "switch.spalnia_elka", action: "off", value: null }), names))
+      .toMatchObject({ title: "Ёлка — выключить", area: "home" });
+    expect(describeEntry(e("tool", "home_panel", { entity_id: "light.l", action: "brightness", value: 40, by: "Маша" }), () => "Лампа"))
+      .toMatchObject({ title: "Лампа — яркость 40%", detail: "с вкладки «Дом» (Маша)" });
+    expect(describeEntry(e("tool", "mcp__home__intent__HassTurnOn", { name: "Ёлка" })).title).toBe("Ёлка — включить");
+    expect(describeEntry(e("tool", "mcp__home__homeassistant__GetLiveContext", {})).title).toBe("Посмотрел состояние дома");
+    expect(describeEntry(e("tool", "schedule_set", { kind: "alarm", at: "2026-11-19 07:15" })).title).toBe("Будильник на 07:15");
+    expect(describeEntry(e("tool", "schedule_set", { kind: "timer", in_seconds: 600 })).title).toBe("Таймер через 10 мин");
+    expect(describeEntry(e("alert", "timer", { id: 29, text: "Таймер на 3 секунды" })).title).toBe("Таймер на 3 секунды");
+    expect(describeEntry(e("tool", "mcp__jarvis__pc_media", { action: "stop" })).title).toBe("Плеер — стоп");
+    expect(describeEntry(e("tool", "Grep", { pattern: "отпуск", path: "/x/vault/10_Projects/a.md", output_mode: "content" })))
+      .toMatchObject({ title: "Поиск в заметках: отпуск", detail: "10_Projects/a.md" });
+    expect(describeEntry(e("web", "browser_navigate", { url: "https://ru.wikipedia.org/wiki/Канберра" })))
+      .toMatchObject({ title: "Открыл страницу", area: "web" });
+    expect(describeEntry(e("tool", "access_revoke", { name: "Маша", role: "resident" })).title).toBe("Забран доступ: Маша");
+  });
+  it("never shows raw JSON even for an unknown tool", () => {
+    const got = describeEntry(e("tool", "mcp__other__strange_tool", { city: "Москва", days: 3, flow_id: "X", empty: "" }));
+    expect(got.title).toBe("strange_tool");
+    expect(got.detail).toBe("city: Москва · days: 3");
+    expect(got.detail).not.toMatch(/[{}"]/);
+    expect(describeEntry(e("tool", "x", "не json")).detail).toBe("не json");
+    expect(describeEntry(e("denied", "Bash", { reason: "запрещено" }))).toMatchObject({ bad: true, detail: "запрещено" });
+    expect(bareTool("mcp__home__intent__HassTurnOff")).toBe("HassTurnOff");
+  });
+});
+
+describe("claude code runs", () => {
+  const run = (over: Partial<CodeRun> = {}): CodeRun => ({
+    id: "r1", project: "jarvis", task: "почини тест", state: "running", branch: "jarvis/jarvis-20261120-r1ab", base_sha: "abc1234def",
+    base_fallback: false, budget_usd: 2, cost_usd: null, cost_estimated: false, est_usd: 0.31, turns: 4, started: 1000, finished: null,
+    summary: "", files: [], added: 0, removed: 0, skipped: [], flags: [], tests: { ok: null, tail: "", ran: false }, ship_mode: "pr",
+    confirm_id: null, commit_sha: "", pushed: false, pr_url: "", error: "", ...over,
+  });
+  const step = (seq: number): CodeStep => ({ run_id: "r1", seq, ts: seq, kind: "bash", tool: "Bash", title: `шаг ${seq}`, detail: "", ok: true });
+
+  it("upserts a run from code_run and says when the state changed", () => {
+    const first = upsertRun({}, run());
+    expect(first.changed).toBe(true);
+    const cost = upsertRun(first.runs, run({ est_usd: 0.5, turns: 5 }));
+    expect(cost.changed).toBe(false); // только цена и ход — реестр проектов не перечитываем
+    expect(cost.runs.r1.turns).toBe(5);
+    expect(upsertRun(cost.runs, run({ state: "review" })).changed).toBe(true);
+  });
+  it("seeds runs from hello and keeps the others", () => {
+    const runs = seedRuns({ old: run({ id: "old", state: "shipped" }) }, [run()]);
+    expect(Object.keys(runs).sort()).toEqual(["old", "r1"]);
+    expect(seedRuns(runs, undefined)).toEqual(runs);
+  });
+  it("appends steps without duplicates, in order, as a ring of 300", () => {
+    let steps = appendSteps([], [step(2), step(1)]);
+    steps = appendSteps(steps, [step(2), step(3)]);
+    expect(steps.map((s) => s.seq)).toEqual([1, 2, 3]);
+    expect(lastSeq(steps)).toBe(3);
+    expect(lastSeq(undefined)).toBe(0);
+    const many = appendSteps([], Array.from({ length: 350 }, (_, i) => step(i + 1)));
+    expect(many.length).toBe(STEP_RING);
+    expect(many[0].seq).toBe(51);
+    expect(lastSeq(appendSteps(many, [step(351)]))).toBe(351);
+  });
+  it("shows cost exactly, estimated, or unknown", () => {
+    // идёт: cost_usd null, est_usd — оценка
+    expect(costText(run())).toBe("≈$0.31 из $2.00");
+    expect(costText(run(), true)).toBe("≈$0.31 из $2");
+    expect(costText(run({ est_usd: null }))).toBe("≈… из $2.00");
+    expect(costShare(run())).toBeCloseTo(0.155);
+    expect(costShare(run({ est_usd: null }))).toBe(0);
+    expect(costShare(run({ est_usd: 5 }))).toBe(1);
+    // закончился: точный итог; оценка, если итога от Claude Code не было
+    const done = { state: "review" as const, finished: 2000, est_usd: null };
+    expect(costText(run({ ...done, cost_usd: 0.37 }))).toBe("$0.37 из $2.00");
+    expect(costText(run({ ...done, cost_usd: 0.37, cost_estimated: true }))).toBe("≈$0.37 из $2.00");
+    expect(costShare(run({ ...done, cost_usd: 0.5 }))).toBe(0.25);
+    expect(costText(run({ ...done, state: "failed", cost_usd: 0 }))).toBe("$0.00 из $2.00");
+  });
+  it("never shows a running run as a final $0.00 (older core: cost_usd 0 while running)", () => {
+    expect(costText(run({ cost_usd: 0, est_usd: 0.31 }))).toBe("≈$0.31 из $2.00");
+    expect(costText(run({ cost_usd: 0, est_usd: null }))).toBe("≈… из $2.00");
+    expect(runChip(run({ cost_usd: 0 }), 1133)?.text).toBe("⏳ работает · 2:13 · ≈$0.31 из $2");
+    // доработка: прошлые ходы плюс оценка текущего
+    expect(costText(run({ cost_usd: 0.4, est_usd: 0.1 }))).toBe("≈$0.50 из $2.00");
+    expect(costText(run({ cost_usd: 0.4, est_usd: null }))).toBe("≈$0.40 из $2.00");
+    expect(costShare(run({ cost_usd: 0.4, est_usd: 0.1 }))).toBe(0.25);
+  });
+  it("re-reads runs that left the open set while offline, including ones in review", () => {
+    const runs = {
+      a: run({ id: "a", state: "running" }), b: run({ id: "b", state: "review" }), c: run({ id: "c", state: "shipped" }),
+      d: run({ id: "d", state: "review" }),
+    };
+    expect(staleRuns(runs, [run({ id: "d", state: "review" })]).sort()).toEqual(["a", "b"]);
+    expect(staleRuns(runs, [])).toContain("b"); // одобрили в Telegram, пока телефон был без связи
+    expect(staleRuns({}, [run()])).toEqual([]);
+  });
+  it("only an active run blocks a new task; a stale active_run does not", () => {
+    const shipped = run({ id: "old", state: "shipped" });
+    const review = run({ id: "rv", state: "review" });
+    expect(busyRun([], { old: shipped }, "old")).toBeUndefined(); // закончился, пока не было связи
+    expect(busyRun([review], { rv: review }, "rv")).toBeUndefined(); // ждёт решения — ядро новую задачу пустит
+    expect(busyRun([], { r1: run() }, "r1")?.id).toBe("r1");
+    expect(busyRun([run({ id: "x" })], {}, null)?.id).toBe("x");
+    expect(busyRun([], {}, "missing")).toBeUndefined();
+  });
+  it("reads _code only for projects pinned for runs", () => {
+    expect(pinOf({ _code: { pinned: false } })).toBeUndefined();
+    expect(pinOf(undefined)).toBeUndefined();
+    expect(pinOf({})?.drift?.length).toBeUndefined();
+    const pinned = { pinned: true as const, pin_hash: "h", drift: [], blocked: [], ship: "commit" as const, can_push: false,
+      visibility: "private", active_run: null, test_cmd: "", build_cmd: "" };
+    expect(pinOf({ _code: pinned })).toBe(pinned);
+  });
+  it("offers «Принять» only for fields the core can change", () => {
+    expect(driftAction("test_cmd")).toEqual({ accept: true, hint: "" });
+    expect(driftAction("build_cmd").accept).toBe(true);
+    for (const f of ["default_branch", "local_path", "repo", "sensitive", "что-то новое"]) {
+      const got = driftAction(f);
+      expect(got.accept).toBe(false);
+      expect(got.hint).toMatch(/не (сменить|меняется)/);
+      expect(got.hint).toMatch(/Верните прежнее значение в заметке/);
+    }
+  });
+  it("lets a stuck «Тесты идут…» go after a reconnect or a timeout", () => {
+    const checks = { a: { ok: null, tail: "", since: 1000 }, b: { ok: true, tail: "ok" }, c: { ok: null, tail: "", since: 1500 } };
+    expect(checkPending(checks.a)).toBe(true);
+    expect(checkPending(checks.b)).toBe(false);
+    expect(checkPending(undefined)).toBe(false);
+    expect(expireChecks(checks, 1000 + CHECK_LIMIT - 1)).toBe(checks); // ещё рано — тот же объект, без перерисовки
+    const late = expireChecks(checks, 1000 + CHECK_LIMIT);
+    expect(late.a.lost).toBe(true);
+    expect(checkPending(late.a)).toBe(false);
+    expect(late.c.lost).toBeUndefined();
+    expect(late.b).toBe(checks.b);
+    const reconnect = expireChecks(checks, 1001, true);
+    expect([reconnect.a.lost, reconnect.c.lost, reconnect.b.lost]).toEqual([true, true, undefined]);
+  });
+  it("shows binary files as such and retries a failed diff", () => {
+    expect(fileNums({ path: "logo.png", added: 0, removed: 0, status: "A", binary: true })).toBe("двоичный");
+    expect(fileNums({ path: "x.py", added: 3, removed: 1, status: "M", binary: false })).toBe("+3 −1");
+    expect(needsDiff(undefined)).toBe(true);
+    expect(needsDiff({ text: "", error: "", busy: true })).toBe(false);
+    expect(needsDiff({ text: "diff", error: "", busy: false })).toBe(false);
+    expect(needsDiff({ text: "", error: "Сервер недоступен", busy: false })).toBe(true);
+    expect(needsDiff({ text: "", error: "", busy: false })).toBe(false); // пустой diff — тоже ответ
+  });
+  it("puts a chip on the project card", () => {
+    expect(runChip(run(), 1133)).toMatchObject({ text: "⏳ работает · 2:13 · ≈$0.31 из $2", tone: "ai", pulse: true });
+    expect(runChip(run({ state: "review", confirm_id: "c1" }), 0)).toMatchObject({ text: "👀 ждёт вашего «да»", tone: "warn" });
+    expect(runChip(run({ state: "blocked", flags: ["secret"] }), 0)).toMatchObject({ text: "⛔ найден секрет", tone: "danger" });
+    expect(runChip(run({ state: "shipped", pr_url: "https://github.com/a/b/pull/1" }), 0)).toMatchObject({ text: "✅ PR", tone: "ok" });
+    expect(runChip(run({ state: "discarded" }), 0)).toBeNull();
+    expect(elapsed({ started: 0, finished: 3725 }, 0)).toBe("1:02:05");
+    expect(projectRuns({ a: run({ id: "a", started: 1 }), b: run({ id: "b", started: 2 }), c: run({ id: "c", project: "x" }) }, "jarvis")
+      .map((r) => r.id)).toEqual(["b", "a"]);
+  });
+  it("speaks plainly about tests, flags and links", () => {
+    expect(testsBadge({ ok: true, tail: "", ran: true }).text).toBe("тесты ✓");
+    expect(testsBadge({ ok: false, tail: "", ran: true }).tone).toBe("danger");
+    expect(testsBadge({ ok: null, tail: "", ran: false }).text).toBe("тесты —");
+    expect(flagText("base_fallback")).toBe("База локальная — fetch не удался");
+    expect(skippedText({ path: "model.bin", reason: "больше 1 МБ" })).toBe("model.bin — больше 1 МБ");
+    expect(safeUrl("https://github.com/argokz/jarvis/pull/7")).toBe("https://github.com/argokz/jarvis/pull/7");
+    expect(safeUrl("javascript:alert(1)")).toBe("");
+    expect(reasonText(run({ state: "failed", error: "упёрся в потолок $2" }))).toBe("упёрся в потолок $2");
+  });
+  it("marks diff lines for colouring", () => {
+    expect(diffLines("diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n same").map((l) => l.kind))
+      .toEqual(["meta", "meta", "meta", "hunk", "del", "add", "ctx"]);
+  });
+  it("reads the probe report as a list of checks", () => {
+    expect(probeChecks({ checks: { bwrap: true, ssh: { ok: false, detail: "прочитал ключ" } } }))
+      .toEqual([{ name: "bwrap", ok: true, detail: "" }, { name: "ssh", ok: false, detail: "прочитал ключ" }]);
+    expect(probeChecks([{ name: "env", ok: true }])).toEqual([{ name: "env", ok: true, detail: "" }]);
+    expect(probeChecks(null)).toEqual([]);
+  });
+  it("keeps the confirmation card when the core did not take the answer", async () => {
+    const card = (id: string) => ({ id, title: id, details: "", channel: "code-agent", created: 0, expires: 0 });
+    const list = [card("a"), card("b")];
+    expect(await settleConfirmation(list, "a", async () => ({ ok: true }), async () => [])).toEqual({ list: [card("b")], error: "" });
+    const failed = await settleConfirmation(list, "a", async () => { throw new Error("Сервер недоступен"); }, async () => { throw new Error("нет"); });
+    expect(failed).toEqual({ list, error: "Сервер недоступен" });
+    const closed = await settleConfirmation(list, "a", async () => { throw new Error("404"); }, async () => [card("b")]);
+    expect(closed.list.map((c) => c.id)).toEqual(["b"]); // вопрос уже закрыли в другом месте
+  });
+  it("does not report a double tap as an error", async () => {
+    const card = (id: string) => ({ id, title: id, details: "", channel: "code-agent", created: 0, expires: 0 });
+    const notFound = Object.assign(new Error("подтверждение не найдено или уже закрыто"), { status: 404 });
+    const second = await settleConfirmation([card("a")], "a", async () => { throw notFound; }, async () => []);
+    expect(second).toEqual({ list: [], error: "" });
+    // 404, а вопрос в списке остался — это настоящая ошибка
+    const still = await settleConfirmation([card("a")], "a", async () => { throw notFound; }, async () => [card("a")]);
+    expect(still.error).toBe("подтверждение не найдено или уже закрыто");
+    // другая ошибка остаётся ошибкой, даже если вопроса уже нет
+    const down = Object.assign(new Error("Сервер недоступен"), { status: 0 });
+    expect((await settleConfirmation([card("a")], "a", async () => { throw down; }, async () => [])).error).toBe("Сервер недоступен");
+  });
+  it("keeps Tab inside the sheet and Esc away from drafts", () => {
+    expect(wrapFocus(3, 2, false)).toBe(0);
+    expect(wrapFocus(3, 0, true)).toBe(2);
+    expect(wrapFocus(3, 1, false)).toBe(-1);
+    expect(wrapFocus(3, -1, false)).toBe(0); // фокус на самой карточке
+    expect(wrapFocus(3, -1, true)).toBe(2);
+    expect(wrapFocus(0, -1, false)).toBe(-1);
+    expect(escCloses(true, ["", "  "])).toBe(true);
+    expect(escCloses(true, ["почини тест"])).toBe(false);
+    expect(escCloses(false, [])).toBe(false); // над карточкой проекта открыт запуск
+  });
+  it("names the channel and describes code journal records", () => {
+    expect(channelName("code-agent")).toBe("Claude Code");
+    const e = (kind: string, name: string, payload: unknown) => ({ kind, name, text: JSON.stringify(payload) });
+    expect(describeEntry(e("code_run", "review", { run: "r1", project: "jarvis", task: "почини тест", cost_usd: 0.42 })))
+      .toMatchObject({ icon: "🧑‍💻", title: "Запуск в jarvis: ждёт решения, $0.42", detail: "почини тест", area: "code" });
+    expect(describeEntry(e("code_tool", "Edit", { run: "r1", summary: "jarvis/agent.py" })))
+      .toMatchObject({ title: "Правка jarvis/agent.py", area: "code" });
+    expect(describeEntry(e("code_tool", "Bash", { run: "r1", summary: "pytest -q" })).title).toBe("Команда: pytest -q");
+    expect(describeEntry(e("code_denied", "Bash", { run: "r1", target: "git push", reason: "коммит делает Jarvis" })))
+      .toMatchObject({ title: "Отказано: Bash", detail: "git push — коммит делает Jarvis", area: "code", bad: true });
+  });
+  it("keeps the project and task of a journal record the core cut at 300 characters", () => {
+    const cut = (payload: unknown) => JSON.stringify(payload).slice(0, 300);
+    const long = { run: "r1", project: "jarvis", task: "почини\nтест «пустой список»\n".repeat(20), cost_usd: 0.42 };
+    const got = describeEntry({ kind: "code_run", name: "review", text: cut(long) });
+    expect(got.title).toBe("Запуск в jarvis: ждёт решения");
+    expect(got.detail.startsWith("почини\nтест «пустой список»")).toBe(true);
+    expect(got.detail).not.toMatch(/[{}]/);
+    const denied = cut({ run: "r1", target: "cat " + "x".repeat(150), reason: "чтение вне копии запрещено: " + "y".repeat(200) });
+    expect(describeEntry({ kind: "code_denied", name: "Read", text: denied }).detail).toMatch(/^cat x+ — чтение вне копии запрещено: y+…$/);
+    const bash = cut({ run: "r1", summary: 'grep -rn "' + 'a\\"'.repeat(120) + '"' });
+    expect(describeEntry({ kind: "code_tool", name: "Bash", text: bash }).title).toMatch(/^Команда: grep -rn "a\\"/);
+    expect(salvage('{"run": "r1", "project": "jar')).toEqual({ run: "r1", project: "jar…" });
+    expect(salvage('{"a": 1, "b": true, "c": null, "d": "x\\u04')).toEqual({ a: 1, b: true, c: null, d: "x…" });
+    expect(salvage('{"cost_usd": 0.4')).toBeNull(); // оборванное число не выдумываем
+    expect(salvage("не json")).toBeNull();
+  });
+});
+
+describe("avatar character", () => {
+  const t0 = 1_000_000;
+  it("follows a voice turn: listening → thinking → speaking → idle with subtitles", () => {
+    let s = avatarInitial();
+    s = avatarReduce(s, { state: "listening" }, t0);
+    expect(s.mood).toBe("listening");
+    s = avatarReduce(s, { state: "thinking", user: "который час" }, t0 + 1000);
+    expect([s.mood, s.user, s.reply]).toEqual(["thinking", "который час", ""]);
+    s = avatarReduce(s, { state: "speaking", text: "Сейчас" }, t0 + 1500);
+    s = avatarReduce(s, { state: "speaking", text: "двадцать два часа." }, t0 + 1600);
+    expect([s.mood, s.reply]).toEqual(["speaking", "Сейчас двадцать два часа."]);
+    s = avatarReduce(s, { state: "idle", after: 2.5 }, t0 + 2000);
+    expect(avatarSettle(s, t0 + 3000).mood).toBe("speaking"); // звук ещё играет
+    expect(avatarSettle(s, t0 + 4600).mood).toBe("idle");
+    expect(subtitlesVisible(avatarSettle(s, t0 + 4600), t0 + 6000)).toBe(true); // субтитры ещё висят
+    expect(subtitlesVisible(avatarSettle(s, t0 + 4600), t0 + 4600 + SUBTITLES_MS + 1)).toBe(false);
+  });
+  it("counts microphones, forgets a lost turn and shows errors briefly", () => {
+    let s = avatarReduce(avatarInitial(), { state: "mics", mics: 1 }, t0);
+    expect(s.mics).toBe(1);
+    s = avatarReduce(s, { state: "thinking", user: "?" }, t0);
+    expect(avatarSettle(s, t0 + 61_000).mood).toBe("idle"); // событие «готово» потерялось — не думать вечно
+    s = avatarReduce(s, { state: "error", text: "STT недоступен" }, t0);
+    expect([s.mood, s.reply]).toEqual(["error", "STT недоступен"]);
+    expect(avatarSettle(s, t0 + 5000).mood).toBe("idle");
+    expect(avatarReduce(s, { state: "что-то новое" }, t0)).toBe(s); // незнакомое событие ничего не меняет
+    expect(avatarCaption("thinking")).toBe("Думаю…");
+  });
+  it("blinks now and then and opens the mouth by loudness", () => {
+    const blinks = Array.from({ length: 1000 }, (_, i) => blinkAt(i * 47)).filter(Boolean).length;
+    expect(blinks).toBeGreaterThan(0);
+    expect(blinks).toBeLessThan(100);
+    expect(rms([])).toBe(0);
+    expect(rms(new Array(100).fill(0))).toBe(0);
+    expect(rms(new Array(100).fill(0.2))).toBeCloseTo(0.8);
+    expect(rms(new Array(100).fill(1))).toBe(1);
+  });
+});
+
+describe("readable errors and the error log", () => {
+  const err = (name: string, message = "x") => Object.assign(new Error(message), { name });
+  it("explains microphone and network failures in plain words", () => {
+    const app = { tauri: true, secure: true };
+    const web = { tauri: false, secure: true };
+    expect(humanize(err("NotAllowedError", "The request is not allowed by the user agent or the platform"), app)).toMatch(/Перезапустите Jarvis/);
+    expect(humanize(err("NotAllowedError"), web)).toMatch(/Разрешите его для этого сайта/);
+    expect(humanize(err("NotFoundError"), app)).toMatch(/Микрофон не найден/);
+    expect(humanize(err("NotReadableError"), app)).toMatch(/занят другой программой/);
+    expect(humanize(new TypeError("Failed to fetch"), app)).toMatch(/Нет связи с ядром/);
+    expect(humanize(new TypeError("navigator.mediaDevices is undefined, getUserMedia"), { tauri: false, secure: false })).toMatch(/HTTPS/);
+    expect(humanize("уже понятный текст", app)).toBe("уже понятный текст");
+    expect(humanize(null, app)).toBe("Что-то пошло не так.");
+  });
+  it("sends reports once per burst, queues them offline and flushes later", async () => {
+    const sent: unknown[] = [];
+    let online = false;
+    const store = new Map<string, string>();
+    const storage = { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => void store.set(k, v), removeItem: (k: string) => void store.delete(k) };
+    let now = 0;
+    const log = new ErrorLog(async (e) => {
+      if (!online) throw new Error("offline");
+      sent.push(e);
+    }, storage, () => ({ role: "owner" }), () => now);
+    await log.report(toReport("microphone", err("NotAllowedError")));
+    await log.report(toReport("microphone", err("NotAllowedError"))); // та же ошибка сразу — не дублируем
+    expect([sent.length, log.pending()]).toEqual([0, 1]);
+    online = true;
+    await log.flush();
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({ role: "owner", where: "microphone", name: "NotAllowedError", level: "error" });
+    now += 11_000;
+    await log.report(toReport("microphone", err("NotAllowedError")));
+    expect([sent.length, log.pending()]).toEqual([2, 0]);
+  });
+  it("never throws, even without storage", async () => {
+    const log = new ErrorLog(async () => {
+      throw new Error("нет связи");
+    }, null);
+    await expect(log.report(toReport("x", "y"))).resolves.toBeUndefined();
+    await expect(log.flush()).resolves.toBeUndefined();
+  });
+});
+
+describe("hands-free conversation", () => {
+  const tone = (amp: number, n = FRAME) => {
+    const f = new Int16Array(n);
+    for (let i = 0; i < n; i++) f[i] = Math.round(Math.sin(i / 3) * amp * 32767);
+    return f;
+  };
+  const silence = () => new Int16Array(FRAME);
+  const run = (ep: Endpointer, frames: Int16Array[]) => frames.map((f) => ep.feed(f)).filter(Boolean);
+
+  it("finds where a phrase starts and ends by the pause, keeping a bit before it", () => {
+    const ep = new Endpointer(PASSIVE);
+    const events = run(ep, [...Array(25).fill(silence()), ...Array(40).fill(tone(0.2)), ...Array(40).fill(silence())]);
+    expect(events.map((e) => e!.type)).toEqual(["start", "end"]);
+    const end = events[1] as { pcm: Int16Array; ms: number };
+    expect(end.ms).toBeGreaterThan(800); // речь + захват до начала + 200 мс хвоста
+    expect(end.ms).toBeLessThan(1400);
+  });
+  it("ignores clicks and adapts to steady background noise", () => {
+    const ep = new Endpointer(PASSIVE);
+    expect(run(ep, [...Array(3).fill(tone(0.3)), ...Array(40).fill(silence())]).map((e) => e!.type)).toEqual(["start", "drop"]);
+    const noisy = new Endpointer(PASSIVE);
+    expect(run(noisy, Array(300).fill(tone(0.01)))).toEqual([]); // ровный гул вентилятора — не речь
+    expect(run(noisy, [...Array(30).fill(tone(0.2)), ...Array(40).fill(tone(0.01))]).map((e) => e!.type)).toEqual(["start", "end"]);
+  });
+  it("cuts a phrase that never ends", () => {
+    const ep = new Endpointer({ ...PASSIVE, maxMs: 1000 });
+    const events = run(ep, Array(80).fill(tone(0.2)));
+    expect(events.slice(0, 2).map((e) => e!.type)).toEqual(["start", "end"]); // дальше речь идёт — начнётся новая фраза
+    expect((events[1] as { ms: number }).ms).toBeLessThanOrEqual(1000);
+  });
+  it("turns any sample rate into 20 ms frames at 16 kHz", () => {
+    const fr = new Framer(48000);
+    const frames = [...fr.push(new Float32Array(960 * 2)), ...fr.push(new Float32Array(500))];
+    expect(frames.every((f) => f.length === FRAME)).toBe(true);
+    expect(frames.length).toBe(Math.floor((960 * 2 + 500) / 3 / FRAME));
+  });
+
+  function rig() {
+    const log: string[] = [];
+    let playing = false;
+    const hf = new HandsFree({
+      sendPassive: () => log.push("passive"),
+      sendCommand: () => log.push("command"),
+      playing: () => playing,
+      chime: () => log.push("chime"),
+    });
+    const say = (t: number) => {
+      for (let i = 0; i < 30; i++) hf.feed(tone(0.2), t + i * 20);
+      for (let i = 0; i < 50; i++) hf.feed(silence(), t + 600 + i * 20);
+    };
+    return { hf, log, say, setPlaying: (p: boolean) => (playing = p) };
+  }
+
+  it("waits for the name, beeps, takes the command and listens on after the answer", () => {
+    const { hf, log, say, setPlaying } = rig();
+    hf.start();
+    say(0);
+    expect([hf.mode, log]).toEqual(["checking", ["passive"]]);
+    hf.wake(2000); // прозвучало только «Клод»
+    expect([hf.mode, log[log.length - 1]]).toEqual(["command", "chime"]);
+    say(2100); // «включи свет»
+    expect([hf.mode, log[log.length - 1]]).toEqual(["answering", "command"]);
+    setPlaying(true);
+    hf.done(true, 4000);
+    hf.tick(4500);
+    expect(hf.mode).toBe("answering"); // ответ ещё звучит — микрофон не слушаем
+    setPlaying(false);
+    hf.tick(5000);
+    expect(hf.mode).toBe("followup"); // можно продолжить без имени
+    hf.tick(5000 + FOLLOWUP_MS + 1);
+    expect(hf.mode).toBe("passive");
+  });
+  it("answers a name and command said together, and ignores speech without the name", () => {
+    const { hf, log, say } = rig();
+    hf.start();
+    say(0);
+    hf.ignored(1500); // разговор не с ассистентом
+    expect(hf.mode).toBe("passive");
+    say(2000);
+    hf.transcript(true, 3000); // «Клод, который час?» одной фразой
+    expect(hf.mode).toBe("answering");
+    hf.done(false, 3500); // клиент не должен слушать продолжение (музыка)
+    hf.tick(4000);
+    expect(hf.mode).toBe("passive");
+    expect(log.filter((x) => x === "passive")).toHaveLength(2);
+  });
+  it("does not lose a phrase said while the previous one is being checked, and gives up waiting for a command", () => {
+    const { hf, log, say } = rig();
+    hf.start();
+    say(0);
+    say(1500); // вторая фраза, пока ядро проверяет первую
+    expect(log).toEqual(["passive"]);
+    hf.ignored(3000);
+    expect([hf.mode, log]).toEqual(["checking", ["passive", "passive"]]); // отправлена следом
+    hf.wake(3500);
+    hf.tick(3500 + COMMAND_WAIT_MS + 1); // позвали и замолчали
+    expect(hf.mode).toBe("passive");
+    hf.error(9000);
+    expect(hf.mode).toBe("passive");
+    hf.stop();
+    say(10000);
+    expect(hf.mode).toBe("off");
+  });
+});
+
+describe("исправления после разбора 24.11", () => {
+  it("ошибки ядра — понятным текстом, а не [object Object]", () => {
+    const v = JSON.stringify({ detail: [{ loc: ["body", "name"], msg: "Field required", type: "missing" }] });
+    expect(errorText(422, v)).toBe("Ядро не приняло запрос: Field required.");
+    expect(errorText(500, "Internal Server Error")).toBe("Ядро не справилось с запросом (ошибка 500). Подробности — в журнале ядра.");
+    expect(errorText(403, JSON.stringify({ detail: "Этот сценарий запускает только владелец" }))).toBe("Этот сценарий запускает только владелец");
+    expect(errorText(401, "")).toBe("Неверный токен");
+    expect(errorText(409, "")).toBe("Ошибка 409");
+  });
+
+  it("после долгого фона связь переоткрывается, после короткого — нет", () => {
+    const opened: string[] = [];
+    class FakeWs {
+      onopen?: () => void;
+      onclose?: (e: { code: number }) => void;
+      onmessage?: unknown;
+      constructor(url: string) {
+        opened.push(url);
+      }
+      close() {
+        this.onclose?.({ code: 1000 });
+      }
+    }
+    const real = globalThis.WebSocket;
+    (globalThis as { WebSocket: unknown }).WebSocket = FakeWs;
+    try {
+      const r = new Reconnecting(() => "ws://x/events/ws", () => {}, () => {});
+      expect(r.resumed(ASLEEP_MS)).toBe(false); // ещё не запущено
+      r.start();
+      expect(r.resumed(5_000)).toBe(false);
+      expect(r.resumed(ASLEEP_MS + 1)).toBe(true);
+      expect(opened).toHaveLength(2);
+      r.stop();
+    } finally {
+      (globalThis as { WebSocket: unknown }).WebSocket = real;
+    }
+  });
+});
+
+describe("приглашение ссылкой", () => {
+  it("ссылка ведёт на приложение ядра, код возвращается из неё", async () => {
+    const { inviteBase, inviteLink, joinCode } = await import("./invite");
+    expect(inviteBase("http://127.0.0.1:8000")).toBe(""); // с телефона такой адрес не открыть
+    expect(inviteBase("https://pc.tail.ts.net/")).toBe("https://pc.tail.ts.net");
+    expect(inviteBase("http://127.0.0.1:8000", "https://pc.tail.ts.net")).toBe("https://pc.tail.ts.net");
+    const link = inviteLink("https://pc.tail.ts.net", "ABCD-EFGH");
+    expect(link).toBe("https://pc.tail.ts.net/app/#join=ABCD-EFGH");
+    expect(joinCode(new URL(link).hash)).toBe("ABCD-EFGH");
+    expect(joinCode("#join=abcd-efgh")).toBe("ABCD-EFGH");
+    expect(joinCode("#quick")).toBe("");
+    expect(joinCode("#join=<script>")).toBe("");
+  });
+});
+
+describe("окно персонажа", () => {
+  it("частые кадры — только пока звучит ответ; моргание не пропускается", async () => {
+    const { blinkAt, frameDelay } = await import("./avatar");
+    expect(frameDelay(true)).toBe(0);
+    const step = frameDelay(false);
+    expect(step).toBeGreaterThan(0);
+    // за любое моргание (140 мс) хотя бы один кадр его застаёт
+    for (let start = 0; start < 4700; start += 7) {
+      const ticks = Array.from({ length: 60 }, (_, i) => start + i * step);
+      expect(ticks.some((t) => blinkAt(t))).toBe(true);
+    }
+  });
+});
+
+describe("разделы на телефоне", () => {
+  it("внизу четыре главных и «Ещё», на широком экране — все", async () => {
+    const { splitTabs } = await import("./nav");
+    const all = ["chat", "home", "features", "tasks", "scenarios", "projects", "settings"].map((id) => ({ id }));
+    const phone = splitTabs(all, true);
+    expect(phone.shown.map((t) => t.id)).toEqual(["chat", "home", "tasks", "scenarios"]);
+    expect(phone.more.map((t) => t.id)).toEqual(["features", "projects", "settings"]);
+    expect(splitTabs(all, false).more).toEqual([]);
+    const resident = ["home", "scenarios", "settings"].map((id) => ({ id }));
+    expect(splitTabs(resident, true).more).toEqual([]); // жильцу «Ещё» не нужно
+  });
+});
+
+describe("название, комната и имена для голоса", () => {
+  const lamp = { name: "Торшер", area_id: "living", renamed: true, aliases: ["лампа у дивана"] };
+  const rooms = [
+    { id: "living", name: "Гостиная" },
+    { id: "kitchen", name: "Кухня" },
+  ];
+
+  it("имя для голоса: пробелы схлопнуты, повтор и имя устройства — без запроса к ядру", async () => {
+    const { aliasProblem, tidy } = await import("./names");
+    expect(tidy("  свет   у  дивана ")).toBe("свет у дивана");
+    expect(aliasProblem("", lamp)).toBe("");
+    expect(aliasProblem("ночник", lamp)).toBe("");
+    expect(aliasProblem("  Лампа   у дивана ", lamp)).toMatch(/уже есть/);
+    expect(aliasProblem("торшер", lamp)).toMatch(/уже называется/);
+    expect(aliasProblem("я".repeat(61), lamp)).toMatch(/60/);
+  });
+
+  it("одно имя для голоса — не на два устройства в одной комнате; в разных комнатах можно", async () => {
+    const { aliasProblem, settingsPatch, takenBy } = await import("./names");
+    const me = { entity_id: "light.lamp", name: "Лампа", aliases: [], area_id: "living", exposed: true, renamed: true };
+    const items = [
+      me,
+      { entity_id: "light.wall", name: "Ночник", aliases: ["бра"], area_id: "living", exposed: true },
+      { entity_id: "light.top", name: "Свет", aliases: [], area_id: "kitchen", exposed: true },
+      { entity_id: "light.spare", name: "Торшер", aliases: [], area_id: "living", exposed: false },
+    ];
+    expect(aliasProblem(" БРА ", me, items)).toMatch(/так уже зовут «Ночник» в этой комнате/);
+    expect(aliasProblem("ночник", me, items)).toMatch(/Ночник/);
+    expect(aliasProblem("свет", me, items)).toBe(""); // «Свет» — на кухне
+    expect(aliasProblem("торшер", me, items)).toBe(""); // скрыт от ассистента
+    expect(takenBy(["Лампа"], "living", "light.lamp", items)).toBe(""); // себя не считаем
+    const form = { name: "Лампа", room: "living", newRoom: "" };
+    expect(settingsPatch(me, { ...form, name: "ночник" }, rooms, items).error).toMatch(/Ночник/);
+    expect(settingsPatch(me, { ...form, name: "свет", room: "kitchen" }, rooms, items).error).toMatch(/«Свет»/);
+    expect(settingsPatch(me, { ...form, name: "свет" }, rooms, items).error).toBe("");
+    expect(settingsPatch(me, { ...form, room: "__new__", newRoom: "Кабинет", name: "Ночник" }, rooms, items).error).toBe("");
+  });
+
+  it("имён для голоса не больше десяти — и сказано почему, даже при пустом поле", async () => {
+    const { aliasProblem, ALIAS_MAX } = await import("./names");
+    const full = { name: "Лампа", aliases: Array.from({ length: ALIAS_MAX }, (_, i) => `имя ${i}`) };
+    expect(aliasProblem("", full)).toMatch(/больше нельзя/);
+    expect(aliasProblem("новое", full)).toMatch(/больше нельзя/);
+  });
+
+  it("в запрос — только изменённое; без изменений — пусто", async () => {
+    const { settingsPatch } = await import("./names");
+    expect(settingsPatch(lamp, { name: " Торшер ", room: "living", newRoom: "" }, rooms).patch).toEqual({});
+    expect(settingsPatch(lamp, { name: "Большой  торшер", room: "living", newRoom: "" }, rooms).patch).toEqual({ name: "Большой торшер" });
+    expect(settingsPatch(lamp, { name: "Торшер", room: "kitchen", newRoom: "" }, rooms).patch).toEqual({ area_id: "kitchen" });
+    expect(settingsPatch(lamp, { name: "Торшер", room: "", newRoom: "" }, rooms).patch).toEqual({ area_id: "" });
+    // лишние пробелы в имени производителя — не правка
+    expect(settingsPatch({ ...lamp, name: "Лампа  Xiaomi" }, { name: "Лампа  Xiaomi", room: "living", newRoom: "" }, rooms).patch).toEqual({});
+  });
+
+  it("новая комната обязательна; существующая по имени — перенос в неё, а не вторая такая же", async () => {
+    const { NEW_ROOM, settingsPatch } = await import("./names");
+    const empty = settingsPatch(lamp, { name: "Торшер", room: NEW_ROOM, newRoom: "  " }, rooms);
+    expect(empty.error).toMatch(/новой комнаты/);
+    expect(settingsPatch(lamp, { name: "Торшер", room: NEW_ROOM, newRoom: " Балкон " }, rooms).patch).toEqual({ new_area: "Балкон" });
+    const known = settingsPatch(lamp, { name: "Торшер", room: NEW_ROOM, newRoom: "кухня" }, rooms);
+    expect(known.patch).toEqual({ area_id: "kitchen" });
+    expect(known.hint).toMatch(/уже есть/);
+    expect(settingsPatch(lamp, { name: "Торшер", room: NEW_ROOM, newRoom: "гостиная" }, rooms).patch).toEqual({});
+  });
+
+  it("пустое название: своё — сбрасывается к названию производителя, иначе просим вписать", async () => {
+    const { settingsPatch } = await import("./names");
+    const reset = settingsPatch(lamp, { name: "   ", room: "living", newRoom: "" }, rooms);
+    expect(reset.patch).toEqual({ name: "" });
+    expect(reset.hint).toMatch(/производителя/);
+    const stock = settingsPatch({ ...lamp, renamed: false }, { name: "", room: "kitchen", newRoom: "" }, rooms);
+    expect(stock.error).toMatch(/Впишите название/);
+  });
+
+  it("отказ ядра читается по-человечески", async () => {
+    const { readable } = await import("./names");
+    expect(readable("имён для голоса — не больше десяти")).toBe("Имён для голоса — не больше десяти.");
+    expect(readable("Ядро не приняло запрос: неверные данные.")).toBe("Ядро не приняло запрос: неверные данные.");
+    expect(readable("  ")).toBe("");
+  });
+});
+
+describe("фокус в карточке после действия", () => {
+  it("нажатая кнопка стала неактивной или исчезла — фокус на поле или на карточку, а не на страницу", async () => {
+    const { keepFocus } = await import("./sheet");
+    const body = {};
+    const g = globalThis as { document?: unknown };
+    const had = g.document;
+    let focused = "";
+    const el = (name: string, extra: Record<string, unknown> = {}) => ({ isConnected: true, focus: () => (focused = name), ...extra });
+    const field = el("field");
+    const sheet = { ...el("sheet"), contains: (x: unknown) => x === field };
+    try {
+      g.document = { body, activeElement: el("save", { disabled: true }) };
+      keepFocus(sheet as unknown as HTMLElement, field as unknown as HTMLElement);
+      expect(focused).toBe("field");
+      focused = "";
+      g.document = { body, activeElement: body }; // ✕ у убранного имени исчез
+      keepFocus(sheet as unknown as HTMLElement, el("outside") as unknown as HTMLElement);
+      expect(focused).toBe("sheet");
+      focused = "";
+      g.document = { body, activeElement: el("phrase") }; // фокус на месте — не трогаем
+      keepFocus(sheet as unknown as HTMLElement, field as unknown as HTMLElement);
+      expect(focused).toBe("");
+    } finally {
+      g.document = had;
+    }
+  });
+});
+
+describe("light theme and markdown", () => {
+  it("keeps light palette WCAG AA readable and switches themes", async () => {
+    const { applyTheme } = await import("./tokens");
+    const c = tokens.light;
+    for (const surface of [c.bg, c.surface, c["surface-2"]]) {
+      expect(contrast(c.text, surface)).toBeGreaterThanOrEqual(4.5);
+      expect(contrast(c.muted, surface)).toBeGreaterThanOrEqual(4.5);
+      for (const semantic of [c.light, c.cool, c.heat, c.ok, c.danger, c.ai]) {
+        expect(contrast(semantic, surface)).toBeGreaterThanOrEqual(3);
+      }
+    }
+    expect(contrast(c["accent-text"], c.accent)).toBeGreaterThanOrEqual(4.5);
+    expect(contrast(c["mine-text"], c.mine)).toBeGreaterThanOrEqual(4.5);
+    expect(contrast(c.bg, c.danger)).toBeGreaterThanOrEqual(4.5);
+
+    const set: Record<string, string> = {};
+    const dataset: Record<string, string> = {};
+    expect(applyTheme({ style: { setProperty: (k, v) => (set[k] = v) }, dataset: dataset as DOMStringMap }, "auto", true)).toBe("light");
+    expect(set["--bg"]).toBe(c.bg);
+    expect(dataset.theme).toBe("light");
+  });
+
+  it("parses markdown blocks and inline tokens safely without allowing javascript: links", async () => {
+    const { dayLabel, parseBlocks, parseInline } = await import("./markdown");
+    const blocks = parseBlocks("# Заголовок\n\nТекст **важно** и `x = 1`\n\n- раз\n- два\n\n```python\nprint(1)\n```");
+    expect(blocks.map((b) => b.kind)).toEqual(["heading", "paragraph", "list", "code"]);
+    expect(blocks[3]).toEqual({ kind: "code", lang: "python", code: "print(1)" });
+
+    const inl = parseInline("Сайт [пример](https://example.com) и [плохо](javascript:alert(1))");
+    expect(inl.some((i) => i.kind === "link" && i.url === "https://example.com")).toBe(true);
+    expect(inl.some((i) => i.kind === "link" && i.url.startsWith("javascript:"))).toBe(false);
+
+    const base = new Date(2026, 10, 29, 14, 0, 0).getTime();
+    expect(dayLabel(base / 1000, base)).toBe("Сегодня");
+    expect(dayLabel((base - 86_400_000) / 1000, base)).toBe("Вчера");
+  });
+
+  it("formats Android TV remote tiles and journal entries", () => {
+    const tvTile: HomeItem = {
+      entity_id: "remote.tv", domain: "remote", kind: "", name: "Xiaomi TV", device: "TV", area: "Зал",
+      control: true, available: true, exposed: true, secondary: false, state: "on", on: true, unit: "",
+      tv: true, activity: "Кинопоиск",
+    };
+    expect(iconOf(tvTile)).toBe("📺");
+    expect(tone(tvTile)).toBe("ai");
+    expect(pillOf(tvTile)).toBe("media");
+    expect(tileState(tvTile)).toBe("Кинопоиск");
+    expect(stateText(tvTile)).toBe("включено · Кинопоиск");
+    expect(describeEntry({ kind: "tool", name: "home_tv_app", text: '{"entity_id":"remote.tv","app":"YouTube"}' }, () => "Телевизор").title)
+      .toBe("Телевизор — открыть «YouTube»");
+  });
+
+  it("authenticates WebSockets via first message without leaking token in URL", async () => {
+    const { wsBareUrl } = await import("./config");
+    expect(wsBareUrl({ server: "https://pc.ts.net/", token: "secret" }, "/events/ws")).toBe("wss://pc.ts.net/events/ws");
+
+    const sock = new FakeSock();
+    const v = new VoiceClient(() => "ws://x/voice/ws", {}, () => sock, () => "my-secret");
+    const p = v.connect();
+    sock.onopen?.({});
+    expect(JSON.parse(sock.sent[0] as string)).toEqual({ type: "auth", token: "my-secret" });
+    sock.emit({ type: "hello", tts: true, stt: true, sample_rate: 22050 });
+    await p;
+
+    expect(
+      describeEntry({ kind: "alert", name: "webhook:leak", text: '{"message":"Протечка!","priority":5}' }).title,
+    ).toBe("Протечка!");
+    expect(describeEntry({ kind: "tool", name: "scenario_delete", text: '{"name":"Кино"}' }).title).toBe("Удалён сценарий: Кино");
   });
 });

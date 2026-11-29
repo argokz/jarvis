@@ -52,6 +52,14 @@ export class Desktop {
   /** Показать главное окно (из быстрого окна) и спрятать быстрое. */
   openMain = () => this.call<null>("open_main", undefined, null);
   hideQuick = () => this.call<null>("hide_quick", undefined, null);
+  /** Окно персонажа; в браузере — та же страница в новой вкладке. */
+  async openAvatar(): Promise<void> {
+    if (!this.present) {
+      window.open(`${location.pathname}#avatar`, "jarvis-avatar", "noopener,width=400,height=640");
+      return;
+    }
+    await this.call<null>("open_avatar", undefined, null);
+  }
 
   /** Открыть ссылку в браузере системы: из окна Tauri обычная ссылка никуда не ведёт. */
   async open(url: string): Promise<void> {

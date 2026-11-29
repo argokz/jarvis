@@ -4,7 +4,17 @@
 mod local;
 
 use serde::Serialize;
+use tauri::webview::{PermissionKind, PermissionResponse};
 use tauri::Manager;
+
+/// Что окну можно: только микрофон — для кнопки 🎙. Камера, экран, геопозиция — нет.
+/// На Linux без этого обработчика WebKitGTK молча отказывает, и страница видит «NotAllowedError».
+fn permission(kind: PermissionKind) -> PermissionResponse {
+    match kind {
+        PermissionKind::Microphone => PermissionResponse::Allow,
+        _ => PermissionResponse::Deny,
+    }
+}
 
 /// Адрес ядра и токен для клиента.
 #[derive(Serialize)]
@@ -127,6 +137,7 @@ fn toggle_quick(app: &tauri::AppHandle) {
         return;
     }
     let built = tauri::WebviewWindowBuilder::new(app, "quick", tauri::WebviewUrl::App("index.html#quick".into()))
+        .on_permission_request(|_, kind| permission(kind))
         .title("Jarvis — быстро")
         .inner_size(420.0, 620.0)
         .min_inner_size(340.0, 420.0)
@@ -139,6 +150,30 @@ fn toggle_quick(app: &tauri::AppHandle) {
     }
 }
 
+/// Окно персонажа: ассистент с лицом, субтитры разговора и строка вопроса. Повторный вызов прячет его.
+#[cfg(desktop)]
+fn toggle_avatar(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("avatar") {
+        if window.is_visible().unwrap_or(false) {
+            let _ = window.hide();
+        } else {
+            let _ = window.show();
+            let _ = window.set_focus();
+        }
+        return;
+    }
+    let built = tauri::WebviewWindowBuilder::new(app, "avatar", tauri::WebviewUrl::App("index.html#avatar".into()))
+        .on_permission_request(|_, kind| permission(kind))
+        .title("Клод")
+        .inner_size(380.0, 600.0)
+        .min_inner_size(300.0, 440.0)
+        .always_on_top(true)
+        .build();
+    if let Err(e) = built {
+        eprintln!("окно персонажа не открылось: {e}");
+    }
+}
+
 /// Из быстрого окна — в главное.
 #[tauri::command]
 fn open_main(app: tauri::AppHandle) {
@@ -146,6 +181,15 @@ fn open_main(app: tauri::AppHandle) {
         let _ = quick.hide();
     }
     reveal(&app);
+}
+
+/// Кнопка в шапке главного окна: показать или спрятать персонажа.
+#[tauri::command]
+fn open_avatar(app: tauri::AppHandle) {
+    #[cfg(desktop)]
+    toggle_avatar(&app);
+    #[cfg(not(desktop))]
+    let _ = app;
 }
 
 #[tauri::command]
@@ -186,8 +230,9 @@ fn tray(app: &tauri::App) -> tauri::Result<()> {
 
     let open = MenuItem::with_id(app, "open", "Открыть Jarvis", true, None::<&str>)?;
     let quick = MenuItem::with_id(app, "quick", "Быстрое окно", true, None::<&str>)?;
+    let avatar = MenuItem::with_id(app, "avatar", "Персонаж", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Выйти", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&open, &quick, &quit])?;
+    let menu = Menu::with_items(app, &[&open, &quick, &avatar, &quit])?;
     let mut builder = TrayIconBuilder::with_id("main")
         .tooltip("Jarvis")
         .menu(&menu)
@@ -195,6 +240,7 @@ fn tray(app: &tauri::App) -> tauri::Result<()> {
         .on_menu_event(|app, event| match event.id.as_ref() {
             "open" => reveal(app),
             "quick" => toggle_quick(app),
+            "avatar" => toggle_avatar(app),
             "quit" => app.exit(0),
             _ => {}
         })
@@ -221,6 +267,8 @@ pub fn run() {
             .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
                 if args.iter().any(|a| a == "--quick") {
                     toggle_quick(app);
+                } else if args.iter().any(|a| a == "--avatar") {
+                    toggle_avatar(app);
                 } else {
                     reveal(app);
                 }
@@ -240,9 +288,15 @@ pub fn run() {
     }
     builder
         .invoke_handler(tauri::generate_handler![
-            local_conn, services, service_action, show_window, open_external, open_main, hide_quick
+            local_conn, services, service_action, show_window, open_external, open_main, hide_quick, open_avatar
         ])
         .setup(|app| {
+            // главное окно создаётся здесь, а не в tauri.conf.json: только так ему можно дать микрофон
+            let main = tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::App("index.html".into()))
+                .on_permission_request(|_, kind| permission(kind));
+            #[cfg(desktop)]
+            let main = main.title("Jarvis").inner_size(460.0, 800.0).min_inner_size(360.0, 520.0).visible(false);
+            main.build()?;
             #[cfg(desktop)]
             {
                 let args: Vec<String> = std::env::args().collect();
@@ -262,10 +316,14 @@ pub fn run() {
                 }
                 // окно создаётся скрытым: при входе в систему (--hidden) оно остаётся в трее
                 let quick = args.iter().any(|a| a == "--quick");
+                let avatar = args.iter().any(|a| a == "--avatar");
                 if quick {
                     toggle_quick(app.handle());
                 }
-                if !(has_tray && (quick || args.iter().any(|a| a == "--hidden"))) {
+                if avatar {
+                    toggle_avatar(app.handle());
+                }
+                if !(has_tray && (quick || avatar || args.iter().any(|a| a == "--hidden"))) {
                     reveal(app.handle());
                 }
             }

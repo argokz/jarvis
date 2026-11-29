@@ -1,179 +1,423 @@
 <script setup lang="ts">
-import { computed, onMounted } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from "vue";
+import AvatarView from "./components/AvatarView.vue";
+import Character from "./components/Character.vue";
 import ChatView from "./components/ChatView.vue";
 import DeviceSheet from "./components/DeviceSheet.vue";
 import FeaturesView from "./components/FeaturesView.vue";
 import HomeView from "./components/HomeView.vue";
+import Icon, { type IconName } from "./components/Icon.vue";
+import ProjectSheet from "./components/ProjectSheet.vue";
 import ProjectsView from "./components/ProjectsView.vue";
 import QuickView from "./components/QuickView.vue";
+import RunSheet from "./components/RunSheet.vue";
 import ScenariosView from "./components/ScenariosView.vue";
 import SettingsView from "./components/SettingsView.vue";
+import SignInView from "./components/SignInView.vue";
 import SimpleView from "./components/SimpleView.vue";
 import TasksView from "./components/TasksView.vue";
+import { settle } from "./lib/avatar";
 import { desktop } from "./lib/desktop";
-import { adoptLocal, connect, scheduleAction, state, type Tab } from "./lib/state";
+import { usd } from "./lib/format";
+import { splitTabs } from "./lib/nav";
+import { adoptLocal, connect, scheduleAction, setTheme, state, type Tab } from "./lib/state";
+import type { ThemeMode } from "./lib/tokens";
 
-const tabs: { id: Tab; label: string; icon: string }[] = [
-  { id: "chat", label: "Чат", icon: "💬" },
-  { id: "home", label: "Дом", icon: "🏠" },
-  { id: "features", label: "Функции", icon: "🧩" },
-  { id: "tasks", label: "Задачи", icon: "⚡" },
-  { id: "scenarios", label: "Сценарии", icon: "🎬" },
-  { id: "projects", label: "Проекты", icon: "📁" },
-  { id: "settings", label: "Настройки", icon: "⚙️" },
+const ALL_TABS: { id: Tab; label: string; icon: IconName }[] = [
+  { id: "chat", label: "Чат", icon: "chat" },
+  { id: "home", label: "Дом", icon: "home" },
+  { id: "features", label: "Функции", icon: "features" },
+  { id: "tasks", label: "Задачи", icon: "tasks" },
+  { id: "scenarios", label: "Сценарии", icon: "scenarios" },
+  { id: "projects", label: "Проекты", icon: "projects" },
+  { id: "settings", label: "Настройки", icon: "settings" },
 ];
+// жильцу — дом, сценарии и подключение; остальное ядро ему всё равно не отдаст
+const RESIDENT: Tab[] = ["home", "scenarios", "settings"];
+const tabs = computed(() => (state.role === "resident" ? ALL_TABS.filter((t) => RESIDENT.includes(t.id)) : ALL_TABS));
+const wide = typeof matchMedia === "undefined" ? null : matchMedia("(min-width: 900px)");
+const narrow = ref(wide ? !wide.matches : false);
+const onWideChange = (e: MediaQueryListEvent) => (narrow.value = !e.matches);
+wide?.addEventListener("change", onWideChange);
+
+const nav = computed(() => splitTabs(tabs.value, narrow.value));
+const moreOpen = ref(false);
+const moreTab = computed(() => nav.value.more.find((t) => t.id === state.tab));
+const moreMenu = ref<HTMLElement>();
+
+async function toggleMore() {
+  moreOpen.value = !moreOpen.value;
+  if (moreOpen.value) {
+    await nextTick();
+    moreMenu.value?.querySelector("button")?.focus();
+  }
+}
+function pick(id: Tab) {
+  state.tab = id;
+  moreOpen.value = false;
+}
+
+const THEME_ORDER: ThemeMode[] = ["dark", "light", "auto"];
+const THEME_LABEL: Record<ThemeMode, string> = { dark: "Тёмная тема", light: "Светлая тема", auto: "Тема как в системе" };
+const THEME_ICON: Record<ThemeMode, IconName> = { dark: "moon", light: "sun", auto: "auto" };
+function cycleTheme() {
+  const next = THEME_ORDER[(THEME_ORDER.indexOf(state.theme) + 1) % THEME_ORDER.length];
+  setTheme(next);
+}
+
+const assistantName = computed(() => state.report?.name || state.assistant || "Jarvis");
+const headMood = computed(() => {
+  if (state.voice.phase === "recording") return "listening" as const;
+  if (state.voice.phase === "thinking" || state.sending) return "thinking" as const;
+  if (state.voice.phase === "speaking") return "speaking" as const;
+  return settle(state.avatar, Date.now()).mood;
+});
 const statusText = computed(
   () => ({ online: "на связи", connecting: "подключаюсь…", offline: "нет связи" })[state.status],
 );
-// быстрое окно из трея — та же страница с меткой #quick: только «сейчас», сценарии и строка вопроса
 const quick = desktop.windowLabel === "quick" || (typeof location !== "undefined" && location.hash === "#quick");
+const avatar = desktop.windowLabel === "avatar" || (typeof location !== "undefined" && location.hash === "#avatar");
 const sheet = computed(() => state.home?.items.find((i) => i.entity_id === state.sheet) ?? null);
 const ringing = computed(() => state.schedule.filter((s) => s.state === "ringing"));
+const codeSheet = computed(() => state.role === "owner" && !!(state.projectSheet || state.runSheet));
+
+function onKey(e: KeyboardEvent) {
+  if (!e.altKey || e.ctrlKey || e.metaKey || codeSheet.value || state.sheet) return;
+  const idx = Number(e.key) - 1;
+  if (idx >= 0 && idx < tabs.value.length) {
+    e.preventDefault();
+    pick(tabs.value[idx].id);
+  }
+}
+
 onMounted(async () => {
-  await adoptLocal(); // на ПК с ядром оболочка сама отдаёт адрес и токен
+  window.addEventListener("keydown", onKey);
+  await adoptLocal();
   if (!state.conn.token) state.tab = "settings";
   connect();
+});
+onBeforeUnmount(() => {
+  window.removeEventListener("keydown", onKey);
+  wide?.removeEventListener("change", onWideChange);
 });
 </script>
 
 <template>
   <QuickView v-if="quick" />
+  <AvatarView v-else-if="avatar && state.role === 'owner'" />
+  <SignInView v-else-if="state.role === 'guest'" />
   <SimpleView v-else-if="state.role === 'simple'" />
-  <div v-else class="shell">
-    <div class="body">
-    <header class="top">
-      <strong>Jarvis</strong>
-      <span class="status" :class="state.status" :title="state.conn.server">
-        <i></i>{{ statusText }}
-      </span>
-    </header>
-
-    <div v-if="state.confirmations.length && state.tab !== 'tasks'" class="alert" @click="state.tab = 'tasks'">
-      ⚠️ Нужно подтверждение ({{ state.confirmations.length }}) — открыть
-    </div>
-    <div v-for="r in ringing" :key="r.id" class="ring" role="alert">
-      <span>🔔 {{ r.title }}</span>
-      <button class="primary small" @click="scheduleAction(r.id, 'stop')">Стоп</button>
-      <button class="small" @click="scheduleAction(r.id, 'snooze')">Через 10 минут</button>
-    </div>
-    <div v-if="state.error" class="error" role="alert" @click="state.error = ''">{{ state.error }}</div>
-
-    <main>
-      <ChatView v-if="state.tab === 'chat'" />
-      <HomeView v-else-if="state.tab === 'home'" />
-      <FeaturesView v-else-if="state.tab === 'features'" />
-      <TasksView v-else-if="state.tab === 'tasks'" />
-      <ScenariosView v-else-if="state.tab === 'scenarios'" />
-      <ProjectsView v-else-if="state.tab === 'projects'" />
-      <SettingsView v-else @saved="state.tab = 'chat'" />
-    </main>
-    </div>
-
+  <div v-else class="shell" :inert="codeSheet">
     <nav class="tabs" aria-label="Разделы">
+      <div class="brand">
+        <button
+          v-if="state.role === 'owner'" class="face" :title="`Окно персонажа: ${assistantName}`"
+          :aria-label="`Открыть окно персонажа ${assistantName}`" @click="desktop.openAvatar()"
+        >
+          <Character :mood="headMood" :blink="false" />
+        </button>
+        <div class="brand-meta">
+          <strong>{{ state.role === "owner" ? assistantName : "Jarvis" }}</strong>
+          <span class="status small" :class="state.status" :title="state.conn.server">
+            <i></i>{{ statusText }}
+          </span>
+        </div>
+      </div>
+
       <button
-        v-for="t in tabs" :key="t.id" :class="{ active: state.tab === t.id }"
-        :aria-current="state.tab === t.id ? 'page' : undefined" :title="t.label" @click="state.tab = t.id"
+        v-for="(t, i) in nav.shown" :key="t.id" class="nav-btn" :class="{ active: state.tab === t.id }"
+        :aria-current="state.tab === t.id ? 'page' : undefined"
+        :title="narrow ? t.label : `${t.label} (Alt+${i + 1})`"
+        @click="pick(t.id)"
       >
-        <span class="icon">{{ t.icon }}</span>
-        <span>{{ t.label }}</span>
+        <span class="icon"><Icon :name="t.icon" :size="20" /></span>
+        <span class="lbl">{{ t.label }}</span>
         <b v-if="t.id === 'tasks' && state.confirmations.length" class="dot">{{ state.confirmations.length }}</b>
       </button>
+
+      <button
+        v-if="nav.more.length" class="nav-btn" :class="{ active: !!moreTab }" aria-haspopup="menu" :aria-expanded="moreOpen"
+        :title="moreTab ? moreTab.label : 'Ещё разделы'" @click="toggleMore"
+      >
+        <span class="icon"><Icon :name="moreTab ? moreTab.icon : 'more'" :size="20" /></span>
+        <span class="lbl">{{ moreTab ? moreTab.label : "Ещё" }}</span>
+      </button>
+
+      <div v-if="moreOpen" ref="moreMenu" class="more" role="menu" aria-label="Ещё разделы" @keydown.esc="moreOpen = false">
+        <button v-for="t in nav.more" :key="t.id" role="menuitem" :class="{ active: state.tab === t.id }" @click="pick(t.id)">
+          <Icon :name="t.icon" :size="18" />
+          <span>{{ t.label }}</span>
+        </button>
+      </div>
+
+      <div class="side-foot">
+        <div v-if="state.role === 'owner' && state.report" class="spend small muted" title="Расход моделей за сегодня">
+          Сегодня: <b>{{ usd(state.report.spent_today.usd) }}</b>
+        </div>
+        <button type="button" class="ghost theme-btn" :title="THEME_LABEL[state.theme]" :aria-label="THEME_LABEL[state.theme]" @click="cycleTheme">
+          <Icon :name="THEME_ICON[state.theme]" :size="17" />
+          <span class="small">{{ { dark: "Тёмная", light: "Светлая", auto: "Авто" }[state.theme] }}</span>
+        </button>
+      </div>
     </nav>
+
+    <div class="body">
+      <header class="top">
+        <button
+          v-if="state.role === 'owner'" class="face mobile-only" :title="`Окно персонажа: ${assistantName}`"
+          :aria-label="`Открыть окно персонажа ${assistantName}`" @click="desktop.openAvatar()"
+        >
+          <Character :mood="headMood" :blink="false" />
+        </button>
+        <strong class="top-title">
+          <span class="mobile-only">{{ state.role === "owner" ? assistantName : "Jarvis" }}</span>
+          <span class="desktop-only">{{ ALL_TABS.find((t) => t.id === state.tab)?.label }}</span>
+          <span v-if="state.role === 'resident' && state.user" class="who"> · {{ state.user }}</span>
+        </strong>
+        <button
+          type="button" class="ghost icon-only mobile-only" :title="THEME_LABEL[state.theme]"
+          :aria-label="THEME_LABEL[state.theme]" @click="cycleTheme"
+        >
+          <Icon :name="THEME_ICON[state.theme]" :size="18" />
+        </button>
+        <span class="status pill-status mobile-only" :class="state.status" :title="state.conn.server">
+          <i></i>{{ statusText }}
+        </span>
+      </header>
+
+      <div v-if="state.confirmations.length && state.tab !== 'tasks'" class="banner warn-banner" @click="state.tab = 'tasks'">
+        <Icon name="alert" :size="18" />
+        <span>Нужно подтверждение ({{ state.confirmations.length }}) — открыть</span>
+      </div>
+      <div v-for="r in ringing" :key="r.id" class="ring" role="alert">
+        <Icon name="bell" :size="18" />
+        <span>{{ r.title }}</span>
+        <button class="primary small" @click="scheduleAction(r.id, 'stop')">Стоп</button>
+        <button class="small" @click="scheduleAction(r.id, 'snooze')">Через 10 мин</button>
+      </div>
+      <div v-if="state.error" class="banner err-banner" role="alert" @click="state.error = ''">
+        <span>{{ state.error }}</span>
+        <Icon name="close" :size="15" />
+      </div>
+      <div v-if="state.health" class="banner err-banner" role="alert" @click="state.health = ''">
+        <span>{{ state.health }}</span>
+        <Icon name="close" :size="15" />
+      </div>
+
+      <main>
+        <ChatView v-if="state.tab === 'chat'" />
+        <HomeView v-else-if="state.tab === 'home'" />
+        <FeaturesView v-else-if="state.tab === 'features'" />
+        <TasksView v-else-if="state.tab === 'tasks'" />
+        <ScenariosView v-else-if="state.tab === 'scenarios'" />
+        <ProjectsView v-else-if="state.tab === 'projects'" />
+        <SettingsView v-else @saved="state.tab = 'chat'" />
+      </main>
+    </div>
   </div>
   <DeviceSheet v-if="sheet" :item="sheet" @close="state.sheet = ''" />
+  <ProjectSheet v-if="state.role === 'owner' && state.projectSheet" />
+  <RunSheet v-if="state.role === 'owner' && state.runSheet" />
 </template>
 
 <style scoped>
-/* Телефон: разделы внизу, под большим пальцем. Широкий экран: разделы слева, содержимому — вся ширина. */
 .shell {
   height: 100%;
   display: flex;
   flex-direction: column;
   padding-top: env(safe-area-inset-top);
 }
-.body { flex: 1; min-height: 0; min-width: 0; display: flex; flex-direction: column; }
+.body { flex: 1; min-height: 0; min-width: 0; display: flex; flex-direction: column; order: -1; }
+.desktop-only, .brand, .side-foot { display: none; }
+
 .top {
   display: flex;
-  justify-content: space-between;
-  align-items: center;
-  padding: 10px 16px;
-  border-bottom: 1px solid var(--line);
-}
-.status { font-size: 13px; color: var(--muted); display: flex; align-items: center; gap: 6px; }
-.status i { width: 8px; height: 8px; border-radius: 50%; background: var(--danger); }
-.status.online i { background: var(--ok); }
-.status.connecting i { background: var(--warn); }
-.alert, .error { margin: 8px 16px 0; padding: 8px 12px; border-radius: 10px; cursor: pointer; font-size: 14px; }
-.alert { background: color-mix(in srgb, var(--warn) 18%, transparent); }
-.ring {
-  margin: 8px 16px 0;
-  padding: 8px 12px;
-  border-radius: 10px;
-  display: flex;
-  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
-  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--line);
+  background: var(--glass);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  z-index: 4;
+}
+.top-title { margin-right: auto; font-size: 16px; font-weight: 650; }
+.who { font-weight: 400; color: var(--muted); }
+.icon-only { padding: 6px; min-width: 36px; min-height: 36px; border-radius: 999px; color: var(--muted); }
+
+.face {
+  width: 38px; height: 38px; padding: 0; border: 1px solid var(--line);
+  background: var(--surface); border-radius: 50%; flex: none; box-shadow: none;
+}
+.face:hover { background: var(--surface-2); border-color: var(--line-strong); }
+.face :deep(svg) { width: 36px; height: 36px; }
+
+.status { font-size: 12.5px; color: var(--muted); display: inline-flex; align-items: center; gap: 6px; }
+.pill-status { padding: 4px 10px; border-radius: 999px; background: var(--surface); border: 1px solid var(--line); }
+.status i { width: 8px; height: 8px; border-radius: 50%; background: var(--danger); flex: none; }
+.status.online i { background: var(--ok); box-shadow: 0 0 8px color-mix(in srgb, var(--ok) 60%, transparent); }
+.status.connecting i { background: var(--warn); }
+
+.banner, .ring {
+  margin: 10px 16px 0;
+  padding: 10px 14px;
+  border-radius: 12px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 14px;
+  border: 1px solid var(--line);
+}
+.banner { cursor: pointer; }
+.banner span { flex: 1; min-width: 0; }
+.warn-banner {
+  background: color-mix(in srgb, var(--warn) 14%, var(--surface));
+  border-color: color-mix(in srgb, var(--warn) 38%, transparent);
+  color: var(--text);
+}
+.err-banner {
+  background: color-mix(in srgb, var(--danger) 13%, var(--surface));
+  border-color: color-mix(in srgb, var(--danger) 36%, transparent);
+}
+.ring {
+  flex-wrap: wrap;
+  background: color-mix(in srgb, var(--accent) 14%, var(--surface));
+  border-color: color-mix(in srgb, var(--accent) 40%, transparent);
 }
 .ring span { flex: 1; min-width: 150px; font-weight: 600; }
-.error { background: color-mix(in srgb, var(--danger) 16%, transparent); }
+
 main { flex: 1; min-height: 0; display: flex; flex-direction: column; }
-/* разговор и списки не растягиваются на весь монитор: длинные строки читать трудно; дом — сеткой во всю ширину */
-main > :deep(*:not(.home)) { width: 100%; max-width: 820px; margin-left: auto; margin-right: auto; }
+main > :deep(*:not(.home):not(.cols)) { width: 100%; max-width: 860px; margin-left: auto; margin-right: auto; }
+
+/* Мобильная нижняя панель */
 .tabs {
   display: grid;
-  grid-template-columns: repeat(7, minmax(0, 1fr));
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  position: relative;
   border-top: 1px solid var(--line);
-  padding-bottom: env(safe-area-inset-bottom);
-  background: var(--surface);
+  padding: 4px 6px calc(4px + env(safe-area-inset-bottom));
+  background: var(--surface-glass);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  z-index: 5;
 }
-.tabs button {
+.nav-btn {
   border: 0;
-  border-radius: 0;
-  background: none;
-  padding: 8px 4px 10px;
+  border-radius: 12px;
+  background: transparent;
+  box-shadow: none;
+  padding: 6px 4px;
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 2px;
+  justify-content: center;
+  gap: 3px;
   font-size: 11px;
+  font-weight: 500;
   color: var(--muted);
   position: relative;
-  min-height: 52px;
+  min-height: 50px;
   min-width: 0;
 }
-.tabs button span:not(.icon) { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.tabs button.active { color: var(--accent); }
-.tabs button:hover:not(:disabled) { background: none; color: var(--text); }
-/* узкий телефон: семь подписей не помещаются — подпись только у открытого раздела */
-@media (max-width: 479px) {
-  .tabs button:not(.active) span:not(.icon) { display: none; }
-  .tabs .icon { font-size: 22px; }
+.nav-btn .lbl { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nav-btn.active { color: var(--accent); font-weight: 600; }
+.nav-btn:hover:not(:disabled) { background: color-mix(in srgb, var(--surface-2) 65%, transparent); color: var(--text); }
+.nav-btn.active:hover:not(:disabled) { color: var(--accent); }
+
+.more {
+  position: absolute;
+  right: 10px;
+  bottom: calc(100% + 8px);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 210px;
+  padding: 6px;
+  border: 1px solid var(--line-strong);
+  border-radius: 15px;
+  background: var(--surface);
+  box-shadow: var(--shadow-lg);
+  z-index: 10;
 }
-@media (min-width: 900px) {
-  .shell { flex-direction: row; }
-  .tabs {
-    order: -1;
-    display: flex;
-    flex-direction: column;
-    width: 92px;
-    padding: 12px 6px env(safe-area-inset-bottom);
-    gap: 4px;
-    border-top: 0;
-    border-right: 1px solid var(--line);
-  }
-  .tabs button { border-radius: 12px; min-height: 60px; }
-  .tabs button.active { background: var(--surface-2); }
+.tabs .more button {
+  border: 0; box-shadow: none; background: transparent;
+  flex-direction: row; justify-content: flex-start; gap: 10px;
+  font-size: 14.5px; min-height: 44px; padding: 8px 12px; border-radius: 10px; color: var(--text);
 }
-.tabs .icon { font-size: 19px; }
+.tabs .more button:hover { background: var(--surface-2); }
+.tabs .more button.active { color: var(--accent); background: var(--surface-2); font-weight: 600; }
+
 .dot {
   position: absolute;
   top: 4px;
-  left: calc(50% + 8px);
+  left: calc(50% + 6px);
   background: var(--danger);
   color: var(--bg);
   border-radius: 999px;
   font-size: 11px;
+  font-weight: 700;
   padding: 0 6px;
+  line-height: 17px;
+}
+
+/* Десктопная боковая панель */
+@media (min-width: 900px) {
+  .shell { flex-direction: row; }
+  .body { order: 0; }
+  .mobile-only { display: none !important; }
+  .desktop-only { display: inline; }
+
+  .top { padding: 12px 22px; background: transparent; backdrop-filter: none; }
+  .top-title { font-size: 17px; }
+
+  .tabs {
+    display: flex;
+    flex-direction: column;
+    width: 220px;
+    flex: none;
+    padding: 14px 10px calc(14px + env(safe-area-inset-bottom));
+    gap: 3px;
+    border-top: 0;
+    border-right: 1px solid var(--line);
+    background: color-mix(in srgb, var(--surface) 60%, var(--bg));
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 4px 8px 14px;
+    margin-bottom: 4px;
+    border-bottom: 1px solid var(--line);
+  }
+  .brand-meta { display: flex; flex-direction: column; min-width: 0; gap: 1px; }
+  .brand-meta strong { font-size: 15px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  .nav-btn {
+    flex-direction: row;
+    justify-content: flex-start;
+    gap: 11px;
+    padding: 0 12px;
+    min-height: 42px;
+    font-size: 14px;
+    border-radius: 10px;
+  }
+  .nav-btn.active {
+    background: color-mix(in srgb, var(--accent) 14%, var(--surface-2));
+    color: var(--accent);
+  }
+  .dot { position: static; margin-left: auto; }
+
+  .side-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    margin-top: auto;
+    padding: 10px 6px 0;
+    border-top: 1px solid var(--line);
+  }
+  .spend b { color: var(--text); font-weight: 600; }
+  .theme-btn { padding: 6px 9px; min-height: 34px; border-radius: 9px; color: var(--muted); }
 }
 </style>

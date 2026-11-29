@@ -45,6 +45,7 @@ export function stateText(item: HomeItem): string {
   }
   if (item.on === null) return "";
   const parts = [item.on ? "включено" : "выключено"];
+  if (item.on && item.activity) parts.push(item.activity);
   if (item.on && item.brightness !== undefined) parts.push(`яркость ${item.brightness}%`);
   if (item.volume !== undefined) parts.push(`громкость ${item.volume}%`);
   return parts.join(" · ");
@@ -100,7 +101,7 @@ export function pillOf(i: HomeItem): PillKind | null {
   if (!i.available) return i.control && !["button", "scene", "script"].includes(i.domain) ? "offline" : null;
   if (i.domain === "light" && i.on) return "light";
   if (POWER.includes(i.domain) && i.on) return "power";
-  if (i.domain === "media_player" && i.on) return "media";
+  if ((i.domain === "media_player" || i.domain === "remote") && i.on) return "media";
   if (i.domain === "sensor" && i.kind === "temperature") return "climate";
   return null;
 }
@@ -125,7 +126,7 @@ export function pills(all: HomeItem[]): Pill[] {
 /** Цвет включённого устройства — по его смыслу, а не по типу плитки. */
 export function tone(i: HomeItem): "light" | "ok" | "ai" | "heat" | "cool" {
   if (i.domain === "light") return "light";
-  if (i.domain === "media_player") return "ai";
+  if (i.domain === "media_player" || i.domain === "remote") return "ai";
   if (i.domain === "climate") return "heat";
   if (i.domain === "cover") return "cool";
   return "ok";
@@ -153,7 +154,7 @@ export const isPress = (i: HomeItem): boolean => ["button", "scene", "script"].i
 /** Значок по смыслу устройства; сырой идентификатор в интерфейс не выводится. */
 export function iconOf(i: HomeItem): string {
   const byDomain: Record<string, string> = {
-    light: "💡", fan: "🌀", cover: "🪟", climate: "🌡", vacuum: "🧹", humidifier: "💧", scene: "✨", script: "▶️", button: "🔘",
+    light: "💡", fan: "🌀", cover: "🪟", climate: "🌡", vacuum: "🧹", humidifier: "💧", scene: "✨", script: "▶️", button: "🔘", remote: "📺",
   };
   if (i.domain === "media_player") return i.kind === "tv" || /(^|\s)(tv|тв|телевизор)/i.test(i.name) ? "📺" : "🔊";
   if (i.domain === "switch" || i.domain === "input_boolean") return i.kind === "outlet" ? "🔌" : "⏻";
@@ -217,6 +218,7 @@ export function tileState(i: HomeItem): string {
   if (i.on === null) return "";
   const level = levelOf(i);
   if (!i.on) return i.domain === "media_player" && level ? `выкл · ${level.value}%` : "выключено";
+  if (i.activity) return i.activity;
   return level ? `${level.value}%` : "включено";
 }
 

@@ -1,21 +1,67 @@
 /**
  * Токены оформления: один JSON — источник цветов для всего клиента (и для будущего экспорта в Dart).
- * Тема тёмная по умолчанию, без чистого чёрного; цвета закреплены за смыслом: свет — янтарный,
- * холод и тепло — голубой и розовый, «в порядке» — зелёный, авария — красный, ассистент и медиа — индиго.
+ * Поддерживаются тёмная, светлая и системная темы с гарантией читаемости по WCAG AA.
+ * Цвета закреплены за смыслом: свет — янтарный, холод и тепло — голубой и розовый, «в порядке» — зелёный,
+ * авария — красный, ассистент и медиа — индиго.
  */
 import tokens from "../tokens.json";
 
 export { tokens };
+export type ThemeMode = "dark" | "light" | "auto";
+export type ResolvedTheme = "dark" | "light";
+
+const THEME_KEY = "jarvis.theme";
+
+export function loadTheme(): ThemeMode {
+  try {
+    const v = localStorage.getItem(THEME_KEY);
+    return v === "light" || v === "auto" || v === "dark" ? v : "dark";
+  } catch {
+    return "dark";
+  }
+}
+
+export function saveTheme(mode: ThemeMode): void {
+  try {
+    localStorage.setItem(THEME_KEY, mode);
+  } catch {
+    /* не критично */
+  }
+}
+
+export function resolveTheme(mode: ThemeMode, prefersLight = false): ResolvedTheme {
+  if (mode === "auto") return prefersLight ? "light" : "dark";
+  return mode;
+}
 
 /** Имена и значения CSS-переменных: --bg, --surface, …, --radius, --motion. */
-export function cssVars(t: typeof tokens = tokens): Record<string, string> {
+export function cssVars(
+  t: { color: Record<string, string>; radius: string; motion: string } = tokens,
+): Record<string, string> {
   const out: Record<string, string> = { "--radius": t.radius, "--motion": t.motion };
   for (const [name, value] of Object.entries(t.color)) out[`--${name}`] = value;
   return out;
 }
 
+export function themeVars(theme: ResolvedTheme): Record<string, string> {
+  const palette = theme === "light" ? tokens.light : tokens.color;
+  return cssVars({ color: palette, radius: tokens.radius, motion: tokens.motion });
+}
+
 export function applyTokens(root: { style: { setProperty(name: string, value: string): void } }): void {
   for (const [name, value] of Object.entries(cssVars())) root.style.setProperty(name, value);
+}
+
+export function applyTheme(
+  root: { style: { setProperty(name: string, value: string): void }; dataset?: DOMStringMap },
+  mode: ThemeMode,
+  prefersLight = typeof matchMedia !== "undefined" && matchMedia("(prefers-color-scheme: light)").matches,
+): ResolvedTheme {
+  const resolved = resolveTheme(mode, prefersLight);
+  for (const [name, value] of Object.entries(themeVars(resolved))) root.style.setProperty(name, value);
+  root.style.setProperty("color-scheme", resolved);
+  if (root.dataset) root.dataset.theme = resolved;
+  return resolved;
 }
 
 /** Контраст двух цветов #RRGGBB по WCAG 2: от 1 до 21. */

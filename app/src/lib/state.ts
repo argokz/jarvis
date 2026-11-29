@@ -1,20 +1,39 @@
 import { reactive } from "vue";
 import {
-  Api, ApiError, type Confirmation, type JournalEvent, type Message, type Project, type Scenario, type Scheduled,
-  type FlowStep, type HomeAction, type HomeItem, type HomeOverview, type SpeechCheck, type StatusReport, type Try,
+  Api, ApiError, type ChatAttachment, type CodeRun, type CodeStatus, type CodeStep, type Confirmation, type JournalEvent, type ShipMode,
+  type Message, type Project, type Scenario, type Scheduled, type SpendingReport,
+  type FlowStep, type HomeAction, type HomeItem, type HomeOverview, type Role, type SpeechCheck, type StatusReport,
+  type Try, type VoiceTimings,
 } from "./api";
-import { Player, Recorder } from "./audio";
-import { type Conn, forgetConn, loadConn, saveConn, storedElsewhere, wsUrl } from "./config";
+import { MicStream, Player, Recorder } from "./audio";
+import { HandsFree, type Mode as HandsFreeMode } from "./handsfree";
+import { ErrorLog, humanize, toReport } from "./errors";
+import { initial as avatarInitial, reduce as avatarReduce } from "./avatar";
+import { type Conn, forgetConn, loadConn, saveConn, storedElsewhere, wsBareUrl } from "./config";
+import {
+  appendSteps, CHECK_LIMIT, type CheckState, expireChecks, lastSeq, seedRuns, settleConfirmation, staleRuns, upsertRun,
+} from "./code";
 import { applyItem, type Before, cacheable, fromCache, optimistic, rollback, snapshot } from "./home";
 import { desktop, type Service, type ServiceAction } from "./desktop";
 import { Reconnecting, type Status } from "./events";
 import { mergeMessages } from "./messages";
+import { applyTheme, loadTheme, saveTheme, type ThemeMode } from "./tokens";
 import { VoiceClient } from "./voice";
 
 export type VoicePhase = "idle" | "recording" | "thinking" | "speaking";
 export type Tab = "chat" | "features" | "home" | "tasks" | "scenarios" | "projects" | "settings";
 
 const FAST_KEY = "jarvis.fast";
+const ROLE_KEY = "jarvis.role";
+/** Роль с прошлого запуска: чтобы жилец не видел на миг интерфейс владельца, пока ядро не ответило. */
+function loadRole(): Role | "guest" {
+  try {
+    const r = localStorage.getItem(ROLE_KEY);
+    return r === "resident" || r === "simple" || r === "owner" ? r : "owner";
+  } catch {
+    return "owner";
+  }
+}
 const HOME_KEY = "jarvis.home";
 function loadHome(): HomeOverview | null {
   try {
@@ -33,11 +52,16 @@ function loadFast(): boolean {
 
 export const state = reactive({
   conn: loadConn() as Conn,
+  theme: loadTheme() as ThemeMode,
   tab: "chat" as Tab,
-  role: "owner" as "owner" | "simple", // «простой» профиль: только плитки открытых ему устройств
+  // кто подключён: владелец, жилец, простой профиль; guest — токена нет или его не приняли: экран входа
+  role: loadRole() as Role | "guest",
+  user: "", // имя, под которым владелец выдал доступ
   assistant: "", // имя ассистента от ядра (у простого профиля сводки /status нет)
   fast: loadFast(), // сообщения из чата отвечает быстрая модель и вслух — как голосу
   report: null as StatusReport | null,
+  timings: null as VoiceTimings | null,
+  spending: null as SpendingReport | null,
   speechCheck: null as SpeechCheck | null,
   checkingSpeech: false,
   services: [] as Service[],
@@ -53,6 +77,7 @@ export const state = reactive({
   autostart: null as boolean | null, // null — оболочки нет или она не умеет автозапуск
   status: "offline" as Status,
   error: "",
+  health: "", // сторож ядра: «функция не отвечает»; отдельно от error — следующий запрос его не стирает
   messages: [] as Message[],
   journal: [] as JournalEvent[],
   confirmations: [] as Confirmation[],
@@ -62,18 +87,42 @@ export const state = reactive({
   scenarioRunning: "",
   scenarioSaid: null as { id: string; text: string } | null,
   sending: false,
+  stream: { active: false, text: "", tool: "" }, // живой поток хода агента (шаги и текст по мере генерации)
+  // Claude Code: запуски, их шаги (последние 300), проверка песочницы, открытые карточки
+  runs: {} as Record<string, CodeRun>,
+  steps: {} as Record<string, CodeStep[]>,
+  code: null as CodeStatus | null,
+  probing: false,
+  checks: {} as Record<string, CheckState>, // «Проверить тесты»: ok null — идёт, lost — результат потерялся
+  projectSheet: "", // проект, чья карточка открыта
+  runSheet: "", // запуск поверх карточки проекта: закрыли — вернулись к проекту
   voice: { phase: "idle" as VoicePhase, transcript: "", phrases: [] as string[], error: "" },
+  avatar: avatarInitial(), // окно персонажа: что сейчас в разговоре с любым голосовым клиентом
+  // разговор без кнопки: микрофон этого окна слушает всё время и откликается на имя ассистента
+  // после запуска выключено: включают нажатием (звуку и микрофону нужен жест, а два слушающих окна
+  // или окно вместе со службой jarvis-voice отвечали бы дважды)
+  handsfree: { on: false, mode: "off" as HandsFreeMode, level: 0, error: "" },
 });
 
 export const api = new Api(() => state.conn);
-const player = new Player();
+export const player = new Player(); // окно персонажа берёт у него громкость ответа для рта
 const recorder = new Recorder();
 
 
 function handleEvent(e: any): void {
   if (e.type === "hello") {
     state.confirmations = e.pending ?? [];
-    void refreshMessages();
+    // пока связи не было, события дома и расписания терялись: плитки и звонки могли устареть
+    if (state.home) refreshHomeSoon();
+    if (e.runs) state.runs = seedRuns(state.runs, e.runs);
+    if (state.role === "owner") {
+      void refreshMessages(); // разговор видит только владелец
+      void refreshSchedule();
+      void syncRuns(); // связь могла пропадать: шаги и состояния за это время
+      void refreshCode(); // проба песочницы могла закончиться, пока связи не было
+      // событие code_check без связи теряется: идущие проверки помечаем, придёт результат — перезапишет
+      state.checks = expireChecks(state.checks, Date.now() / 1000, true);
+    }
   } else if (e.type === "journal") {
     const ev = e as JournalEvent;
     state.journal = [ev, ...state.journal.filter((j) => j.id !== ev.id)].slice(0, 300);
@@ -84,9 +133,18 @@ function handleEvent(e: any): void {
     if (ev.kind === "tool" && ev.name.includes("scenario_save")) void refreshScenarios();
     if ((ev.kind === "user" || ev.kind === "assistant") && !ev.channel?.endsWith("-agent") && ev.text) {
       state.messages = mergeMessages(state.messages, [
-        { id: ev.id, ts: ev.ts, channel: ev.channel, role: ev.kind, text: ev.text },
+        {
+          id: ev.id, ts: ev.ts, channel: ev.channel, role: ev.kind, text: ev.text,
+          ...(ev.cost_usd ? { cost_usd: ev.cost_usd } : {}),
+        },
       ]);
+      if (ev.kind === "assistant") state.stream = { active: false, text: "", tool: "" };
     }
+  } else if (e.type === "chat_stream") {
+    if (e.phase === "start") state.stream = { active: true, text: "", tool: "" };
+    else if (e.phase === "tool") state.stream = { ...state.stream, active: true, tool: String(e.label ?? e.tool ?? "") };
+    else if (e.phase === "delta") state.stream = { ...state.stream, active: true, text: String(e.text ?? "") };
+    else if (e.phase === "done") state.stream = { active: false, text: "", tool: "" };
   } else if (e.type === "confirm") {
     void desktop.showWindow(); // окно могло быть свёрнуто в трей, а вопрос ждёт ответа
     const { type: _t, ...c } = e;
@@ -97,9 +155,24 @@ function handleEvent(e: any): void {
     // живые состояния: ядро пересылает изменения из Home Assistant
     if (e.reload || !state.home || !applyItem(state.home.items, e.item as HomeItem)) refreshHomeSoon();
     else if (e.item) settle((e.item as HomeItem).entity_id); // дом подтвердил — команда больше не «ждёт»
+  } else if (e.type === "voice") {
+    state.avatar = avatarReduce(state.avatar, e, Date.now());
   } else if (e.type === "health") {
-    state.error = String(e.text ?? ""); // сторож ядра: функция перестала отвечать или вернулась
+    state.health = String(e.text ?? ""); // сторож ядра: функция перестала отвечать; пустой текст — вернулась
     void refreshStatus();
+  } else if (e.type === "code_run") {
+    const { runs, changed } = upsertRun(state.runs, e.run as CodeRun);
+    state.runs = runs;
+    if (changed) void refreshProjects(); // плашка запуска на карточке проекта
+  } else if (e.type === "code_step") {
+    const step = e as CodeStep & { type: string };
+    state.steps = { ...state.steps, [step.run_id]: appendSteps(state.steps[step.run_id] ?? [], [step]) };
+  } else if (e.type === "code_probe") {
+    state.probing = false;
+    stopProbeWatch();
+    void refreshCode();
+  } else if (e.type === "code_check") {
+    state.checks = { ...state.checks, [e.project]: { ok: !!e.ok, tail: String(e.tail ?? "") } };
   } else if (e.type === "alert") {
     if (e.state === "ringing") void desktop.showWindow();
     void refreshSchedule(); // сработало, выключили или отложили — список изменился
@@ -107,27 +180,103 @@ function handleEvent(e: any): void {
 }
 
 const events = new Reconnecting(
-  () => wsUrl(state.conn, "/events/ws"),
+  () => wsBareUrl(state.conn, "/events/ws"),
   handleEvent,
   (s) => (state.status = s),
+  () => void connect(), // токен больше не принимают — выясняем, что случилось
+  () => state.conn.token,
+);
+let hiddenSince = 0;
+if (typeof document !== "undefined") {
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) hiddenSince = Date.now();
+    else if (hiddenSince) {
+      events.resumed(Date.now() - hiddenSince);
+      hiddenSince = 0;
+    }
+  });
+}
+const voice = new VoiceClient(
+  () => wsBareUrl(state.conn, "/voice/ws"),
+  {
+    transcript: (t, wake) => {
+      hands.transcript(!!wake, Date.now());
+      if (wake && state.voice.phase === "idle") state.voice.phase = "thinking"; // обращение без кнопки
+      state.voice.transcript = t || "(не расслышал)";
+    },
+    wake: () => hands.wake(Date.now()),
+    ignored: () => hands.ignored(Date.now()),
+    phrase: (t) => state.voice.phrases.push(t),
+    audio: (pcm, rate) => {
+      state.voice.phase = "speaking";
+      player.play(pcm, rate);
+    },
+    error: (t) => {
+      hands.error(Date.now());
+      state.voice.error = t; // ядро уже прислало понятный текст
+      void errors.report({ level: "warn", where: "voice-core", message: t });
+    },
+    done: (info) => {
+      hands.done(info?.followup, Date.now());
+      const wait = () => {
+        if (player.playing) setTimeout(wait, 200);
+        else if (state.voice.phase !== "recording") resetVoice();
+      };
+      wait();
+    },
+  },
+  undefined,
+  () => state.conn.token,
 );
 
-const voice = new VoiceClient(() => wsUrl(state.conn, "/voice/ws"), {
-  transcript: (t) => (state.voice.transcript = t || "(не расслышал)"),
-  phrase: (t) => state.voice.phrases.push(t),
-  audio: (pcm, rate) => {
-    state.voice.phase = "speaking";
-    player.play(pcm, rate);
+// --- разговор без кнопки -------------------------------------------------------------------------
+
+const mic = new MicStream();
+// Фраза не ушла (ядро перезапускалось, связь пропала): ухо возвращается к ожиданию имени — иначе окно
+// оставалось в «проверке» до выключения уха.
+function handsFailed(e: unknown): void {
+  hands.error(Date.now());
+  if (state.voice.phase === "thinking") state.voice.phase = "idle";
+  fail("handsfree", e, (m) => (state.handsfree.error = m));
+}
+const hands = new HandsFree({
+  sendPassive: (pcm) => void voice.sendPassive(pcm).catch(handsFailed),
+  sendCommand: (pcm) => {
+    state.voice.phase = "thinking";
+    void voice.sendAudio(pcm).catch(handsFailed);
   },
-  error: (t) => (state.voice.error = t),
-  done: () => {
-    const wait = () => {
-      if (player.playing) setTimeout(wait, 200);
-      else if (state.voice.phase !== "recording") resetVoice();
-    };
-    wait();
-  },
+  playing: () => player.playing,
+  chime: () => player.chime(),
+  onMode: (mode) => (state.handsfree.mode = mode),
 });
+let handsTimer: ReturnType<typeof setInterval> | undefined;
+
+/** Включить или выключить разговор без кнопки на этом устройстве (запоминается). */
+export async function setHandsFree(on: boolean): Promise<void> {
+  state.handsfree.error = "";
+  state.handsfree.on = on;
+  if (!on) {
+    hands.stop();
+    clearInterval(handsTimer);
+    await mic.stop();
+    state.handsfree.level = 0;
+    return;
+  }
+  if (mic.active) return;
+  try {
+    player.unlock(); // звук ответа и сигнал «слушаю» — после жеста пользователя
+    await mic.start((frame) => {
+      hands.feed(frame, Date.now());
+      state.handsfree.level = hands.level;
+    });
+    hands.start();
+    handsTimer = setInterval(() => hands.tick(Date.now()), 150);
+  } catch (e) {
+    state.handsfree.on = false;
+    hands.stop();
+    fail("handsfree", e, (m) => (state.handsfree.error = m));
+  }
+}
 
 function resetVoice(): void {
   state.voice.phase = "idle";
@@ -135,14 +284,35 @@ function resetVoice(): void {
   state.voice.phrases = [];
 }
 
-async function guard<T>(fn: () => Promise<T>): Promise<T | undefined> {
+async function guard<T>(fn: () => Promise<T>, where = "api"): Promise<T | undefined> {
   try {
     state.error = "";
     return await fn();
   } catch (e) {
-    state.error = e instanceof ApiError || e instanceof Error ? e.message : String(e);
+    state.error = e instanceof ApiError && e.status ? e.message : humanize(e);
+    // 401/403 — ответ ядра по делу, а не сбой; остальное — в журнал для разбора
+    if (!(e instanceof ApiError && (e.status === 401 || e.status === 403))) void errors.report(toReport(where, e, undefined, "warn"));
     return undefined;
   }
+}
+
+/** Журнал ошибок приложения: уходит в ядро (data/logs/client.jsonl), без связи копится и отправляется позже. */
+export const errors = new ErrorLog(
+  async (entry) => void (await api.clientLog(entry)),
+  undefined,
+  () => ({
+    role: state.role,
+    window: (globalThis as { __TAURI_INTERNALS__?: { metadata?: { currentWindow?: { label?: string } } } })
+      .__TAURI_INTERNALS__?.metadata?.currentWindow?.label ?? "browser",
+    url: typeof location === "undefined" ? "" : location.href,
+    ua: typeof navigator === "undefined" ? "" : navigator.userAgent,
+  }),
+);
+
+/** Ошибка, которую видит человек: понятный текст на экране, подробности — в журнал. */
+export function fail(where: string, e: unknown, show: (text: string) => void = (text) => (state.error = text)): void {
+  show(humanize(e));
+  void errors.report(toReport(where, e));
 }
 
 export async function refreshMessages(): Promise<void> {
@@ -208,6 +378,28 @@ export async function refreshAll(): Promise<void> {
 export async function refreshStatus(): Promise<void> {
   const report = await guard(() => api.status());
   if (report) state.report = report;
+}
+
+export async function refreshTimings(): Promise<void> {
+  try {
+    state.timings = await api.voiceTimings(50);
+  } catch {
+    /* замеры — дополнение к сводке */
+  }
+}
+
+export async function refreshSpending(days = 14): Promise<void> {
+  try {
+    state.spending = await api.spending(days);
+  } catch {
+    /* аналитика — дополнение к сводке */
+  }
+}
+
+export function setTheme(mode: ThemeMode): void {
+  state.theme = mode;
+  saveTheme(mode);
+  if (typeof document !== "undefined") applyTheme(document.documentElement, mode);
 }
 
 /** Синтез фразы и её распознавание обратно — проверка обоих серверов речи без микрофона. */
@@ -293,23 +485,44 @@ export async function homeSettings(
   item: HomeItem,
   patch: { name?: string; area_id?: string; new_area?: string; aliases?: string[] },
 ): Promise<string> {
+  if (!Object.keys(patch).length) return ""; // менять нечего — ядро ответило бы «нечего менять»
   try {
     await api.homeSettings(item.entity_id, patch);
   } catch (e) {
     return e instanceof Error ? e.message : String(e);
   }
-  await refreshHome();
+  await refreshHome(); // карточка и плитка берут строку из снимка по entity_id — новое имя и комната видны сразу
   return "";
 }
 
 /** Своя голосовая команда: фразы и шаги сохраняются сценарием в vault. Возвращает текст ошибки или пустую строку. */
 export async function createCommand(name: string, phrases: string[], steps: unknown[]): Promise<string> {
+  return saveScenario({ name, phrases, steps });
+}
+
+export async function saveScenario(body: {
+  name: string;
+  phrases: string[];
+  schedule?: string;
+  without_name?: boolean;
+  steps: unknown[];
+}): Promise<string> {
   try {
-    await api.scenarioCreate({ name, phrases, steps });
+    await api.scenarioCreate(body);
   } catch (e) {
     return e instanceof Error ? e.message : String(e);
   }
   await refreshScenarios();
+  return "";
+}
+
+export async function deleteScenario(id: string): Promise<string> {
+  try {
+    await api.scenarioDelete(id);
+  } catch (e) {
+    return e instanceof Error ? e.message : String(e);
+  }
+  state.scenarios = state.scenarios.filter((s) => s.id !== id);
   return "";
 }
 
@@ -323,10 +536,18 @@ export async function scenarioPhrases(id: string, phrases: string[], withoutName
   }
 }
 
-/** Открыть или закрыть устройство голосовому ассистенту. */
-export async function homeExpose(item: HomeItem, exposed: boolean): Promise<void> {
-  if (await homeCall(() => api.homeExpose(item.entity_id, exposed))) item.exposed = exposed;
-  else await refreshHome();
+/** Открыть или закрыть устройство голосовому ассистенту. Возвращает текст ошибки или пустую строку. */
+export async function homeExpose(item: HomeItem, exposed: boolean): Promise<string> {
+  try {
+    await api.homeExpose(item.entity_id, exposed);
+  } catch (e) {
+    // перечитанный снимок сбросил бы state.homeError — причину отдаём вызвавшему
+    const error = e instanceof Error ? e.message : String(e);
+    await refreshHome();
+    return error;
+  }
+  item.exposed = exposed;
+  return "";
 }
 
 /** Опросить службу производителя заново: так появляются устройства, добавленные в её приложении. */
@@ -390,20 +611,80 @@ export async function adoptLocal(force = false): Promise<boolean> {
   return true;
 }
 
+function setRole(role: Role | "guest"): void {
+  state.role = role;
+  try {
+    localStorage.setItem(ROLE_KEY, role === "guest" ? "owner" : role);
+  } catch {
+    /* не критично */
+  }
+}
+
 export function connect(): void {
-  if (!state.conn.token) return;
+  void errors.flush(); // ошибки, накопленные без связи
+  if (!state.conn.token) {
+    // Без доступа — экран входа, а не настройки владельца с полем «Токен»: новый человек на телефоне
+    // видел именно их. Владелец входит там же («Я владелец»), а на своём ПК — сам (adoptLocal).
+    setRole("guest");
+    return;
+  }
   void (async () => {
-    const who = await guard(() => api.me()); // по роли решаем, что этому подключению показывать и запрашивать
-    state.role = who?.role === "simple" ? "simple" : "owner";
-    state.assistant = who?.name ?? "";
+    let who: Awaited<ReturnType<typeof api.me>> | undefined;
+    try {
+      who = await api.me(); // по роли решаем, что этому подключению показывать и запрашивать
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 401) {
+        events.stop();
+        setRole("guest"); // токен не принят или доступ отозвали — экран входа
+        state.error = "Доступ не действует: войдите по новому коду от владельца.";
+        return;
+      }
+      state.error = e instanceof Error ? e.message : String(e); // ядро недоступно — пробуем ленту, она переподключится сама
+    }
+    if (who) {
+      if (who.role !== state.role && who.role === "resident") state.tab = "home"; // только что вошёл жилец
+      setRole(who.role);
+      state.user = who.user;
+      state.assistant = who.name;
+    }
     events.restart();
     if (state.role === "simple") {
       void refreshHome(); // остального простому профилю ядро не отдаст
       return;
     }
+    if (state.role === "resident") {
+      if (state.tab !== "home" && state.tab !== "scenarios" && state.tab !== "settings") state.tab = "home";
+      void refreshHome();
+      void refreshScenarios();
+      void refreshSchedule();
+      return;
+    }
     void refreshAll();
     void refreshStatus(); // имя ассистента нужно подсказкам на всех вкладках
+    void refreshCode();
   })();
+}
+
+/** Вход по коду от владельца: код меняется на постоянный токен этого устройства. Возвращает ошибку или "". */
+export async function signIn(server: string, code: string): Promise<string> {
+  const conn = { server: server.trim(), token: "" };
+  try {
+    const got = await new Api(() => conn).redeem(code);
+    updateConn({ server: conn.server, token: got.token });
+    state.error = "";
+    return "";
+  } catch (e) {
+    return e instanceof Error ? e.message : String(e);
+  }
+}
+
+/** Выйти: забыть токен на этом устройстве (доступ у владельца остаётся, пока он его не заберёт). */
+export function signOut(): void {
+  events.stop();
+  voice.close();
+  state.conn = { server: state.conn.server, token: "" };
+  saveConn(state.conn);
+  setRole("guest");
 }
 
 /** Произнести фразу на колонке. Возвращает текст ошибки или пустую строку. */
@@ -413,6 +694,27 @@ export async function homeSay(item: HomeItem, text: string): Promise<string> {
     return "";
   } catch (e) {
     return e instanceof Error ? e.message : String(e);
+  }
+}
+
+/** Нажать кнопку пульта Android TV. Возвращает текст ошибки или пустую строку. */
+export async function homeRemote(item: HomeItem, command: string, repeats = 1): Promise<string> {
+  try {
+    await api.homeRemote(item.entity_id, command, repeats);
+    return "";
+  } catch (e) {
+    return e instanceof Error ? e.message : String(e);
+  }
+}
+
+/** Запустить приложение или видео YouTube на телевизоре Android TV. */
+export async function homeApp(item: HomeItem, app: string): Promise< { title: string; error: string } > {
+  try {
+    const r = await api.homeApp(item.entity_id, app);
+    if (!item.on) item.on = true;
+    return { title: r.title, error: "" };
+  } catch (e) {
+    return { title: "", error: e instanceof Error ? e.message : String(e) };
   }
 }
 
@@ -433,20 +735,221 @@ export function updateConn(c: Conn): void {
   connect();
 }
 
-export async function sendText(text: string): Promise<void> {
+export async function sendText(text: string, attachments?: ChatAttachment[]): Promise<void> {
   state.sending = true;
+  state.stream = { active: true, text: "", tool: "" };
   try {
-    const r = await guard(() => api.chat(text));
+    const r = await guard(() => api.chat(text, attachments));
     if (r?.is_error) state.error = r.text;
     await refreshMessages(); // на случай, если лента событий отваливалась
   } finally {
     state.sending = false;
+    state.stream = { active: false, text: "", tool: "" };
   }
 }
 
-export async function resolveConfirmation(id: string, approve: boolean): Promise<void> {
-  await guard(() => api.resolve(id, approve));
-  state.confirmations = state.confirmations.filter((c) => c.id !== id);
+export async function cancelChat(): Promise<void> {
+  try {
+    await api.chatCancel();
+  } catch {
+    /* уже завершился */
+  }
+}
+
+/**
+ * Ответ на подтверждение. Ядро не приняло ответ — карточка остаётся, список перечитываем.
+ * Ошибка возвращается текстом для самой карточки: общая строка ошибки бывает скрыта под карточкой запуска.
+ */
+export async function resolveConfirmation(id: string, approve: boolean): Promise<string> {
+  const got = await settleConfirmation(state.confirmations, id, () => api.resolve(id, approve), () => api.confirmations());
+  state.confirmations = got.list;
+  return got.error;
+}
+
+// ── Claude Code ──────────────────────────────────────────────────────────────
+
+const message = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+
+/** Вызов, чья ошибка уходит в карточку, а не в общую строку: возвращает текст ошибки или "". */
+async function attempt(fn: () => Promise<unknown>): Promise<string> {
+  try {
+    await fn();
+    return "";
+  } catch (e) {
+    return message(e);
+  }
+}
+
+export async function refreshCode(): Promise<void> {
+  try {
+    state.code = await api.codeStatus();
+    if (typeof state.code.probing === "boolean") state.probing = state.code.probing; // ядро знает точно
+  } catch {
+    state.code = null; // ядро без запусков кода — просто не показываем блок
+  }
+  if (!state.probing) stopProbeWatch();
+}
+
+// Проба идёт минуты; если событие code_probe потеряется, «Проверяю…» не должно висеть вечно:
+// пока проба идёт, раз в PROBE_POLL перечитываем /code/status, а через PROBE_LIMIT сдаёмся.
+const PROBE_POLL = 20_000;
+const PROBE_LIMIT = 15 * 60_000;
+let probeWatch: ReturnType<typeof setInterval> | undefined;
+let probeSince = 0;
+function stopProbeWatch(): void {
+  clearInterval(probeWatch);
+  probeWatch = undefined;
+}
+function startProbeWatch(): void {
+  stopProbeWatch();
+  probeSince = Date.now();
+  probeWatch = setInterval(() => {
+    if (Date.now() - probeSince > PROBE_LIMIT) {
+      state.probing = false;
+      stopProbeWatch();
+    }
+    void refreshCode();
+  }, PROBE_POLL);
+}
+
+/** Проверка песочницы: результат придёт событием code_probe (или его покажет GET /code/status). */
+export async function probeCode(): Promise<string> {
+  state.probing = true;
+  const error = await attempt(() => api.codeProbe());
+  if (error) state.probing = false;
+  else startProbeWatch();
+  return error;
+}
+
+/** Запуск и его шаги после последнего известного. */
+export async function loadRun(id: string): Promise<string> {
+  try {
+    const got = await api.run(id, lastSeq(state.steps[id]));
+    state.runs = upsertRun(state.runs, got.run).runs;
+    state.steps = { ...state.steps, [id]: appendSteps(state.steps[id] ?? [], got.steps ?? []) };
+    return "";
+  } catch (e) {
+    return message(e);
+  }
+}
+
+/**
+ * После переподключения: открытые запуски, и те, что закончились, отправлены или выброшены, пока связи
+ * не было (в том числе ждавшие решения), плюс шаги открытого. Реестр проектов — ради свежего active_run.
+ */
+export async function syncRuns(): Promise<void> {
+  let open: CodeRun[];
+  try {
+    open = await api.runs({ active: true });
+  } catch {
+    return;
+  }
+  const stale = staleRuns(state.runs, open);
+  state.runs = seedRuns(state.runs, open);
+  await Promise.all([
+    ...[...new Set([...stale, ...(state.runSheet ? [state.runSheet] : [])])].map(loadRun),
+    refreshProjects(),
+  ]);
+}
+
+/** Недавние запуски всех проектов — для плашек на карточках. */
+export async function refreshRuns(): Promise<void> {
+  try {
+    state.runs = seedRuns(state.runs, await api.runs({ limit: 30 }));
+  } catch {
+    /* ядро без запусков кода — плашек просто не будет */
+  }
+}
+
+export async function loadProjectRuns(project: string): Promise<void> {
+  try {
+    state.runs = seedRuns(state.runs, await api.runs({ project }));
+  } catch {
+    /* список запусков — дополнение к карточке */
+  }
+}
+
+export function openRun(id: string): void {
+  state.runSheet = id;
+  void loadRun(id);
+}
+
+/** Новый запуск: ошибка (403/409/429…) возвращается текстом для карточки проекта. */
+export async function startRun(project: string, task: string, budget?: number): Promise<string> {
+  try {
+    const run = await api.startRun(project, task, budget);
+    if (run?.id) {
+      state.runs = upsertRun(state.runs, run).runs;
+      openRun(run.id);
+    }
+    void refreshProjects();
+    return "";
+  } catch (e) {
+    return message(e);
+  }
+}
+
+export const cancelRun = (id: string) => attempt(() => api.cancelRun(id));
+export const discardRun = (id: string) =>
+  attempt(async () => {
+    await api.discardRun(id);
+    await loadRun(id);
+    void refreshProjects();
+  });
+export const continueRun = (id: string, task: string, budget?: number) =>
+  attempt(async () => {
+    const run = await api.continueRun(id, task, budget);
+    if (run?.id) state.runs = upsertRun(state.runs, run).runs;
+  });
+export const proposeRun = (id: string, mode?: ShipMode, subject?: string) =>
+  attempt(async () => {
+    await api.proposeRun(id, mode, subject);
+    await Promise.all([loadRun(id), refreshConfirmations()]);
+  });
+
+async function refreshConfirmations(): Promise<void> {
+  try {
+    state.confirmations = await api.confirmations();
+  } catch {
+    /* придёт событием confirm */
+  }
+}
+
+/** Правка закреплённых настроек проекта; устаревшие (409) — перечитываем реестр. */
+export async function patchProject(id: string, fields: Record<string, unknown>, hash: string): Promise<string> {
+  try {
+    await api.patchProject(id, fields, hash);
+    await refreshProjects();
+    return "";
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 409) {
+      await refreshProjects();
+      return "Настройки уже изменились на другом устройстве — обновил, проверьте и сохраните ещё раз.";
+    }
+    return message(e);
+  }
+}
+
+/**
+ * Тесты проекта без модели, в песочнице ядра: результат придёт событием code_check. Не пришёл за
+ * CHECK_LIMIT — помечаем потерянным, чтобы «Тесты идут…» не висело и проверку можно было повторить.
+ */
+export async function checkTests(id: string): Promise<string> {
+  state.checks = { ...state.checks, [id]: { ok: null, tail: "", since: Date.now() / 1000 } };
+  const error = await attempt(() => api.checkTests(id));
+  if (error) {
+    const { [id]: _drop, ...rest } = state.checks;
+    state.checks = rest;
+  } else {
+    setTimeout(() => (state.checks = expireChecks(state.checks, Date.now() / 1000)), CHECK_LIMIT * 1000 + 1000);
+  }
+  return error;
+}
+
+export async function addProject(path: string): Promise<string> {
+  const error = await attempt(() => api.addProject(path));
+  if (!error) await refreshProjects();
+  return error;
 }
 
 export async function newSession(): Promise<void> {
@@ -464,6 +967,7 @@ export function setFast(on: boolean): void {
 
 /** Текст быстрой модели — тем же путём, что голос: ответ придёт фразами и вслух, сложное она передаст агенту. */
 export async function askFast(text: string): Promise<void> {
+  hands.busy(Date.now());
   player.unlock();
   player.stop();
   voice.cancel();
@@ -474,7 +978,7 @@ export async function askFast(text: string): Promise<void> {
   try {
     await voice.sendText(text);
   } catch (e) {
-    state.voice.error = e instanceof Error ? e.message : String(e);
+    fail("voice", e, (text) => (state.voice.error = text));
     resetVoice();
   }
 }
@@ -488,6 +992,7 @@ export async function tryPhrase(t: Try): Promise<void> {
 
 /** Нажали кнопку микрофона: перебиваем ответ и начинаем запись. */
 export async function pttStart(): Promise<void> {
+  hands.busy(Date.now());
   player.unlock();
   player.stop();
   voice.cancel();
@@ -497,7 +1002,7 @@ export async function pttStart(): Promise<void> {
     await recorder.start();
     state.voice.phase = "recording";
   } catch (e) {
-    state.voice.error = e instanceof Error ? e.message : String(e);
+    fail("microphone", e, (text) => (state.voice.error = text));
   }
 }
 
@@ -514,7 +1019,7 @@ export async function pttStop(): Promise<void> {
   try {
     await voice.sendAudio(pcm.slice(0, 16000 * 29));
   } catch (e) {
-    state.voice.error = e instanceof Error ? e.message : String(e);
+    fail("voice", e, (text) => (state.voice.error = text));
     resetVoice();
   }
 }

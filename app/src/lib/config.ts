@@ -52,10 +52,16 @@ export function httpUrl(c: Conn, path: string): string {
   return c.server.replace(/\/+$/, "") + path;
 }
 
-/** Браузеры не умеют заголовки у WebSocket, поэтому токен — в query. */
-export function wsUrl(c: Conn, path: string): string {
+/** Чистый адрес WebSocket без токена в URL (авторизация идёт первым сообщением {type: "auth", token}). */
+export function wsBareUrl(c: Conn, path: string): string {
   const u = new URL(path, c.server.replace(/\/+$/, "") + "/");
   u.protocol = u.protocol === "https:" ? "wss:" : "ws:";
+  return u.toString();
+}
+
+/** Совместимый адрес WebSocket с ?token= для внешних клиентов и тестов. */
+export function wsUrl(c: Conn, path: string): string {
+  const u = new URL(wsBareUrl(c, path));
   u.searchParams.set("token", c.token);
   return u.toString();
 }

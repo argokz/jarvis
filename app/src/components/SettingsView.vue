@@ -2,12 +2,25 @@
 import { reactive, ref } from "vue";
 import { Api } from "../lib/api";
 import { desktop } from "../lib/desktop";
-import { adoptLocal, connect, newSession, state, updateConn } from "../lib/state";
+import { adoptLocal, connect, newSession, setTheme, signOut, state, updateConn } from "../lib/state";
+import type { ThemeMode } from "../lib/tokens";
+import AccessView from "./AccessView.vue";
+import CodeSettings from "./CodeSettings.vue";
+import CoreSettings from "./CoreSettings.vue";
+import Icon, { type IconName } from "./Icon.vue";
+import SignInForm from "./SignInForm.vue";
 
 const emit = defineEmits<{ saved: [] }>();
+const props = defineProps<{ tokenOnly?: boolean }>();
 const form = reactive({ ...state.conn });
 const check = ref("");
 const busy = ref(false);
+
+const THEMES: { id: ThemeMode; label: string; icon: IconName }[] = [
+  { id: "dark", label: "Тёмная", icon: "moon" },
+  { id: "light", label: "Светлая", icon: "sun" },
+  { id: "auto", label: "Системная", icon: "auto" },
+];
 
 async function save() {
   busy.value = true;
@@ -15,8 +28,8 @@ async function save() {
   try {
     const probe = new Api(() => form);
     await probe.health();
-    const who = await probe.me(); // проверка токена; подходит и «простому» профилю
-    check.value = who.role === "owner" ? "✅ Подключено." : "✅ Подключено: простой профиль.";
+    const who = await probe.me();
+    check.value = who.role === "owner" ? "✅ Подключено." : `✅ Подключено: ${who.user}.`;
     updateConn(form);
     emit("saved");
   } catch (e) {
@@ -44,8 +57,33 @@ async function reset() {
 </script>
 
 <template>
-  <div class="page scroll">
-    <form class="card form" @submit.prevent="save">
+  <div class="page scroll cols">
+    <div v-if="!props.tokenOnly" class="card form">
+      <b>Оформление</b>
+      <span class="small muted">Палитра сохраняется для этого устройства с проверкой читаемости текста.</span>
+      <div class="theme-seg" role="radiogroup" aria-label="Тема оформления">
+        <button
+          v-for="t in THEMES" :key="t.id" type="button" role="radio" :aria-checked="state.theme === t.id"
+          :class="{ on: state.theme === t.id }" @click="setTheme(t.id)"
+        >
+          <Icon :name="t.icon" :size="16" />
+          <span>{{ t.label }}</span>
+        </button>
+      </div>
+    </div>
+
+    <div v-if="!props.tokenOnly && state.role !== 'owner' && state.role !== 'guest'" class="card form">
+      <b>Вы вошли как {{ state.user || "гость" }}</b>
+      <span class="small muted">Ядро: {{ state.conn.server }}. Доступ выдал владелец — он же может его забрать.</span>
+      <button @click="signOut">Выйти на этом устройстве</button>
+    </div>
+
+    <AccessView v-if="!props.tokenOnly && state.role === 'owner' && state.conn.token" />
+    <CoreSettings v-if="!props.tokenOnly && state.role === 'owner' && state.conn.token" />
+    <CodeSettings v-if="!props.tokenOnly && state.role === 'owner' && state.conn.token" />
+
+    <form v-if="props.tokenOnly || state.role === 'owner'" class="card form" @submit.prevent="save">
+      <b>Подключение к ядру</b>
       <label>
         <span>Адрес ядра</span>
         <input v-model="form.server" placeholder="https://pc.tailnet.ts.net" autocomplete="url" inputmode="url" />
@@ -59,13 +97,19 @@ async function reset() {
       <div v-if="check" class="small">{{ check }}</div>
     </form>
 
-    <div v-if="state.role === 'owner'" class="card">
+    <div v-if="!props.tokenOnly && state.role === 'owner'" class="card form">
+      <b>Войти по коду</b>
+      <span class="small muted">Если это устройство должно работать не как владелец, а по коду, выданному владельцем.</span>
+      <SignInForm />
+    </div>
+
+    <div v-if="!props.tokenOnly && state.role === 'owner'" class="card form">
       <b>Разговор</b>
       <p class="small muted">Сессия общая для всех устройств. Новый разговор не стирает память в vault.</p>
       <button :disabled="!state.conn.token" @click="reset">Начать новый разговор</button>
     </div>
 
-    <div v-if="state.role === 'owner'" class="card small">
+    <div v-if="!props.tokenOnly && state.role === 'owner'" class="card small">
       <b>Подсказки</b>
       <ul class="muted">
         <li>С телефона удобнее всего через Tailscale: <code>tailscale serve</code> даёт HTTPS-адрес ядра.</li>
@@ -78,7 +122,32 @@ async function reset() {
 
 <style scoped>
 .form { display: flex; flex-direction: column; gap: 12px; }
-label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--muted); }
-ul { padding-left: 18px; margin: 6px 0 0; }
-code { font-size: 12px; }
+p { margin: 0; }
+label { display: flex; flex-direction: column; gap: 5px; font-size: 13px; color: var(--muted); }
+ul { padding-left: 18px; margin: 6px 0 0; display: flex; flex-direction: column; gap: 4px; }
+code { font-size: 12px; padding: 1px 5px; border-radius: 5px; background: var(--surface-2); }
+.theme-seg {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  padding: 4px;
+  border-radius: 12px;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+}
+.theme-seg button {
+  border: 0;
+  box-shadow: none;
+  background: transparent;
+  border-radius: 9px;
+  min-height: 38px;
+  font-size: 13.5px;
+  color: var(--muted);
+}
+.theme-seg button.on {
+  background: var(--surface);
+  color: var(--text);
+  font-weight: 600;
+  box-shadow: var(--shadow-sm);
+}
 </style>

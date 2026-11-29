@@ -4,10 +4,12 @@
  * всё, что пришло с другим номером, — хвост отменённого ответа, его игнорируем.
  */
 export interface VoiceHandlers {
-  transcript?(text: string): void;
+  transcript?(text: string, wake?: boolean): void;
   phrase?(text: string): void;
   error?(text: string): void;
-  done?(): void;
+  done?(info?: { followup?: boolean }): void;
+  wake?(): void; // фраза без кнопки: прозвучало только имя — ядро ждёт команду
+  ignored?(text: string): void; // фраза без кнопки, но к ассистенту не обращались
   audio?(pcm: ArrayBuffer, sampleRate: number): void;
   closed?(): void;
 }
@@ -38,6 +40,7 @@ export class VoiceClient {
     private url: () => string,
     private h: VoiceHandlers = {},
     private factory: (url: string) => Sock = (u) => new WebSocket(u) as unknown as Sock,
+    private token?: () => string,
   ) {}
 
   get busy(): boolean {
@@ -53,6 +56,10 @@ export class VoiceClient {
     ws.binaryType = "arraybuffer";
     this.ws = ws;
     this.ready = new Promise((resolve, reject) => {
+      ws.onopen = () => {
+        const tok = this.token?.();
+        if (tok !== undefined) ws.send(JSON.stringify({ type: "auth", token: tok }));
+      };
       ws.onmessage = (e) => {
         if (typeof e.data === "string") {
           const msg = JSON.parse(e.data);
@@ -94,6 +101,15 @@ export class VoiceClient {
     this.waiting();
   }
 
+  /** Фраза, пойманная без кнопки: ядро само решит, обращались ли к ассистенту по имени. */
+  async sendPassive(pcm: Int16Array): Promise<void> {
+    await this.connect();
+    this.cancel();
+    this.ws!.send(JSON.stringify({ type: "passive" }));
+    this.ws!.send(pcm.buffer.slice(pcm.byteOffset, pcm.byteOffset + pcm.byteLength));
+    this.waiting();
+  }
+
   async sendText(text: string): Promise<void> {
     await this.connect();
     this.cancel();
@@ -119,7 +135,7 @@ export class VoiceClient {
     this.audioTurn = null;
   }
 
-  private onJson(m: { type: string; turn?: number; text?: string }): void {
+  private onJson(m: { type: string; turn?: number; text?: string; wake?: boolean; followup?: boolean }): void {
     if (m.type === "start" || m.type === "pong") return;
     if (m.turn === undefined || m.turn !== this.turn) {
       if (m.type === "audio") this.audioTurn = null;
@@ -127,7 +143,13 @@ export class VoiceClient {
     }
     switch (m.type) {
       case "transcript":
-        this.h.transcript?.(m.text ?? "");
+        this.h.transcript?.(m.text ?? "", m.wake === true);
+        break;
+      case "wake":
+        this.h.wake?.();
+        break;
+      case "ignored":
+        this.h.ignored?.(m.text ?? "");
         break;
       case "text":
         this.h.phrase?.(m.text ?? "");
@@ -140,7 +162,7 @@ export class VoiceClient {
         break;
       case "done":
         this.turnDone = true;
-        this.h.done?.();
+        this.h.done?.(m.followup === undefined ? {} : { followup: m.followup });
         break;
     }
   }

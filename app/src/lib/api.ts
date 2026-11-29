@@ -6,6 +6,7 @@ export interface Message {
   channel: string;
   role: "user" | "assistant";
   text: string;
+  cost_usd?: number;
 }
 export interface JournalEvent {
   type: "journal";
@@ -15,6 +16,7 @@ export interface JournalEvent {
   kind: string;
   name: string;
   text: string;
+  cost_usd?: number;
 }
 export interface Confirmation {
   id: string;
@@ -23,6 +25,8 @@ export interface Confirmation {
   channel: string;
   created: number;
   expires: number;
+  link?: { run?: string }; // к чему относится вопрос: запуск Claude Code
+  approvers?: string[]; // откуда можно ответить; нет поля — откуда угодно
 }
 /** Таймер, напоминание или будильник из планировщика ядра. */
 export interface Scheduled {
@@ -63,7 +67,7 @@ export interface StatusReport {
   name: string;
   wake: string[];
   mics: number;
-  spent_today: { usd: number; turns: number }; // агент и быстрая модель вместе
+  spent_today: { usd: number; turns: number; cap?: number }; // агент и быстрая модель вместе; cap — потолок в день
   features: Feature[];
 }
 export interface SpeechCheck {
@@ -73,6 +77,19 @@ export interface SpeechCheck {
   tts_s: number | null;
   stt_s: number | null;
   error: string;
+}
+export interface VoiceTimings {
+  count: number;
+  median_ms: { stt_ms: number | null; model_ms: number | null; tts_ms: number | null; total_ms: number | null };
+  warm_share: number | null;
+}
+export interface SpendingReport {
+  days: { date: string; usd: number; turns: number }[];
+  total_usd: number;
+  total_turns: number;
+  by_source: { fast: number; agent: number; code: number; prewarm: number };
+  by_channel: Record<string, number>;
+  cache: { read_tokens: number; write_tokens: number; input_tokens: number; hit_share: number | null };
 }
 /** Строка вкладки «Дом»: устройство или датчик из Home Assistant. */
 export interface HomeItem {
@@ -99,6 +116,8 @@ export interface HomeItem {
   aliases?: string[]; // как ещё называть устройство голосом
   renamed?: boolean;
   speaks?: boolean; // колонка умеет произнести текст
+  tv?: boolean; // пульт телевизора Android TV (remote.*)
+  activity?: string; // какое приложение сейчас открыто на телевизоре
 }
 export interface HomeOverview {
   url: string;
@@ -129,22 +148,207 @@ export interface FlowStep {
   fields: FlowField[];
   choices: { value: string; label: string }[];
 }
+/** Как отправлять готовую правку: только коммит, коммит и push, коммит, push и черновик PR. */
+export type ShipMode = "commit" | "push" | "pr";
+/** Закреплённые настройки запусков Claude Code: запуск берёт их, а не заметку в vault. */
+export interface ProjectCode {
+  pinned: true;
+  pin_hash: string;
+  drift: { field: string; pinned: unknown; note: unknown }[]; // заметка разошлась с закреплённым
+  blocked: string[]; // почему запуск сейчас невозможен
+  ship: ShipMode;
+  can_push: boolean;
+  visibility: string;
+  active_run: string | null;
+  test_cmd: string;
+  build_cmd: string;
+  path?: string;
+  default_branch?: string;
+  python?: string | null;
+  deps_links?: string[];
+  allow_tracked_secrets?: boolean;
+}
 export type Project = Record<string, unknown> & {
   id: string;
   status: string;
   _file: string;
   _open_tasks?: number;
+  _code?: ProjectCode | { pinned: false }; // не подключённый к запускам проект из vault — только {pinned: false}
 };
+export type RunState =
+  | "preparing" | "running" | "verifying" | "review" | "shipping" | "shipped"
+  | "empty" | "blocked" | "failed" | "cancelling" | "cancelled" | "interrupted" | "discarded";
+export interface RunFile {
+  path: string;
+  added: number;
+  removed: number;
+  status: string;
+  binary: boolean; // строк не считаем: added и removed — 0
+}
+/** Запуск Claude Code в отдельной копии репозитория. */
+export interface CodeRun {
+  id: string;
+  project: string;
+  task: string;
+  state: RunState;
+  branch: string;
+  base_sha: string;
+  base_fallback: boolean; // fetch не удался — база взята из локальной ветки
+  budget_usd: number;
+  cost_usd: number | null; // точная цена из итога Claude Code; пока запуск идёт — null
+  cost_estimated: boolean;
+  est_usd: number | null; // оценка по ходу работы; null — модели нет в прайсе
+  turns: number;
+  started: number;
+  finished: number | null;
+  summary: string; // отчёт агента — данные, не факты ядра
+  files: RunFile[];
+  added: number;
+  removed: number;
+  skipped: (string | { path: string; reason?: string })[];
+  flags: string[];
+  tests: { ok: boolean | null; tail: string; ran: boolean };
+  ship_mode: ShipMode;
+  confirm_id: string | null;
+  commit_sha: string;
+  pushed: boolean;
+  pr_url: string;
+  error: string;
+  ship_declined?: boolean;
+}
+export type StepKind = "say" | "read" | "search" | "edit" | "write" | "bash" | "test" | "denied" | "note";
+export interface CodeStep {
+  run_id: string;
+  seq: number;
+  ts: number;
+  kind: StepKind;
+  tool: string;
+  title: string;
+  detail: string;
+  ok: boolean | null;
+}
+/** Проверка песочницы для текущей версии Claude Code и потолки трат. */
+export interface CodeStatus {
+  available: boolean;
+  reason: string;
+  probe: { ok: boolean; cli_version: string; ts: number; report: unknown } | null;
+  daily_spent: number;
+  daily_cap: number;
+  default_budget: number;
+  max_budget: number;
+  parallel: number;
+  roots?: string[];
+  model?: string;
+  max_turns?: number;
+  wall_min?: number;
+  probing?: boolean; // проба песочницы идёт прямо сейчас
+}
+/** Папка в ~/projects, которую можно подключить к запускам. */
+export interface Candidate {
+  name: string;
+  path: string;
+  branch: string;
+  origin: string;
+  slug: string;
+  dirty: number;
+  staged_secrets: string[];
+  registered: boolean;
+}
+export interface ChatAttachment {
+  name: string;
+  mime: string;
+  data: string;
+}
 export interface ChatReply {
   text: string;
   is_error: boolean;
   cost_usd: number | null;
 }
 
+export interface ActiveTasks {
+  agent_busy: boolean;
+  scenarios: string[];
+  code_runs: CodeRun[];
+}
+export interface VaultHit {
+  path: string;
+  title: string;
+  score: number;
+  snippet: string;
+}
+/** owner — владелец; resident — жилец: весь дом и сценарии; simple — крупные плитки открытого. */
+export type Role = "owner" | "resident" | "simple";
+export interface AccessUser {
+  id: number;
+  name: string;
+  role: Role;
+  created: number;
+  last_seen: number;
+}
+export interface AccessList {
+  users: AccessUser[];
+  pending: { name: string; role: Role; expires: number }[];
+  roles: Record<string, string>;
+  simple_token: boolean;
+}
+/** Настройка, которую владелец меняет в приложении вместо .env. У ключей value нет — только set. */
+export interface SettingField {
+  key: string;
+  title: string;
+  group: string;
+  kind: "text" | "number" | "bool" | "select" | "secret" | "list";
+  hint: string;
+  source: "app" | "env" | "default";
+  options: string[];
+  low: number;
+  high: number;
+  value?: string;
+  set?: boolean;
+}
+export interface SettingsReport {
+  fields: SettingField[];
+  restart: boolean; // сохранено, но ядро ещё работает со старыми значениями
+  file: string;
+  changed?: string[];
+}
+export interface Invite {
+  code: string;
+  name: string;
+  role: Role;
+  expires: number;
+}
+
 export class ApiError extends Error {
   constructor(public status: number, message: string) {
     super(message);
   }
+}
+
+/**
+ * Текст ошибки ядра для человека. detail бывает строкой, списком ошибок проверки (422 — раньше выходило
+ * «[object Object]») или его нет вовсе (500 — «Internal Server Error»).
+ */
+export function errorText(status: number, body: string): string {
+  if (status === 401) return "Неверный токен";
+  let detail: unknown = body;
+  try {
+    detail = JSON.parse(body).detail ?? body;
+  } catch {
+    /* текст как есть */
+  }
+  const one = (d: unknown): string =>
+    typeof d === "string" ? d : d && typeof d === "object" && "msg" in d ? String((d as { msg: unknown }).msg) : "";
+  const text = (Array.isArray(detail) ? detail.map(one).filter(Boolean).join("; ") : one(detail)).trim();
+  if (status === 422) return `Ядро не приняло запрос: ${text || "неверные данные"}.`;
+  if (status >= 500 && (!text || /^internal server error$/i.test(text) || text.startsWith("<"))) {
+    return `Ядро не справилось с запросом (ошибка ${status}). Подробности — в журнале ядра.`;
+  }
+  return text || `Ошибка ${status}`;
+}
+
+/** Ошибка ответа ядра. */
+async function failure(r: Response): Promise<ApiError> {
+  return new ApiError(r.status, errorText(r.status, await r.text()));
 }
 
 export class Api {
@@ -161,21 +365,86 @@ export class Api {
     } catch (e) {
       throw new ApiError(0, `Сервер недоступен: ${c.server}`);
     }
-    if (!r.ok) {
-      let detail = await r.text();
-      try {
-        detail = JSON.parse(detail).detail ?? detail;
-      } catch {
-        /* текст как есть */
-      }
-      throw new ApiError(r.status, r.status === 401 ? "Неверный токен" : String(detail));
-    }
-    return r.json() as Promise<T>;
+    if (!r.ok) throw await failure(r);
+    const body = await r.text(); // 202 без тела — тоже успех
+    return (body ? JSON.parse(body) : null) as T;
   }
 
-  me = () => this.req<{ role: "owner" | "simple"; name: string }>("/me");
+  /** Ответ текстом, а не JSON: diff запуска. */
+  private async text(path: string): Promise<string> {
+    const c = this.conn();
+    let r: Response;
+    try {
+      r = await fetch(httpUrl(c, path), { headers: { Authorization: `Bearer ${c.token}` } });
+    } catch (e) {
+      throw new ApiError(0, `Сервер недоступен: ${c.server}`);
+    }
+    if (!r.ok) throw await failure(r);
+    return r.text();
+  }
+
+  /** Ошибка приложения → журнал ядра. Работает и без токена (ошибка входа тоже важна). */
+  clientLog = (entry: Record<string, unknown>) => this.post<{ ok: boolean }>("/client-log", entry);
+
+  private post<T>(path: string, body?: unknown): Promise<T> {
+    return this.req<T>(path, { method: "POST", ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+  }
+
+  codeStatus = () => this.req<CodeStatus>("/code/status");
+  codeProbe = () => this.post<unknown>("/code/probe");
+  candidates = () => this.req<Candidate[]>("/projects/candidates");
+  addProject = (path: string, id?: string, sensitive?: boolean) => this.post<Project>("/projects", { path, id, sensitive });
+  /** Правка закреплённых настроек; expected_hash — какие видел владелец (устарели — 409). */
+  patchProject = (id: string, fields: Record<string, unknown>, expected_hash: string) =>
+    this.req<ProjectCode>(`/projects/${encodeURIComponent(id)}/code`, {
+      method: "PATCH",
+      body: JSON.stringify({ ...fields, expected_hash }),
+    });
+  checkTests = (id: string) => this.post<unknown>(`/projects/${encodeURIComponent(id)}/check-tests`);
+  /** Запуски проекта или все (active — только идущие). */
+  runs = (q: { project?: string; active?: boolean; limit?: number } = {}) =>
+    this.req<CodeRun[]>(
+      q.project
+        ? `/projects/${encodeURIComponent(q.project)}/runs?limit=${q.limit ?? 20}`
+        : `/runs?active=${q.active ? 1 : 0}&limit=${q.limit ?? 30}`,
+    );
+  run = (id: string, after = 0) => this.req<{ run: CodeRun; steps: CodeStep[] }>(`/runs/${encodeURIComponent(id)}?after=${after}`);
+  runDiff = (id: string, file?: string, stat = false) =>
+    this.text(`/runs/${encodeURIComponent(id)}/diff?${new URLSearchParams({ ...(file ? { file } : {}), stat: stat ? "1" : "0" })}`);
+  startRun = (project: string, task: string, budget_usd?: number) =>
+    this.post<CodeRun>(`/projects/${encodeURIComponent(project)}/runs`, { task, budget_usd });
+  cancelRun = (id: string) => this.post<unknown>(`/runs/${encodeURIComponent(id)}/cancel`);
+  continueRun = (id: string, task: string, budget_usd?: number) =>
+    this.post<CodeRun>(`/runs/${encodeURIComponent(id)}/continue`, { task, budget_usd });
+  proposeRun = (id: string, mode?: ShipMode, subject?: string) =>
+    this.post<{ confirm_id?: string }>(`/runs/${encodeURIComponent(id)}/propose`, { mode, subject });
+  discardRun = (id: string) => this.post<unknown>(`/runs/${encodeURIComponent(id)}/discard`);
+
+  me = () => this.req<{ role: Role; user: string; name: string }>("/me");
+  access = () => this.req<AccessList>("/access");
+  settings = () => this.req<SettingsReport>("/settings");
+  saveSettings = (changes: Record<string, string | null>) =>
+    this.req<SettingsReport>("/settings", { method: "PUT", body: JSON.stringify({ changes }) });
+  restartCore = () => this.req<{ ok: boolean }>("/settings/restart", { method: "POST" });
+  invite = (name: string, role: string) =>
+    this.req<Invite>("/access/invite", { method: "POST", body: JSON.stringify({ name, role }) });
+  revoke = (id: number) => this.req<{ ok: boolean }>(`/access/${id}`, { method: "DELETE" });
+  cancelInvites = () => this.req<{ ok: boolean }>("/access/invites/cancel", { method: "POST" });
+  /** Вход по коду от владельца: токен не нужен, нужен только адрес ядра. */
+  redeem = (code: string) =>
+    this.req<{ token: string; name: string; role: Role }>("/access/redeem", { method: "POST", body: JSON.stringify({ code }) });
   homeSay = (id: string, text: string) =>
     this.req<{ ok: boolean }>(`/home/entity/${encodeURIComponent(id)}/say`, { method: "POST", body: JSON.stringify({ text }) });
+  homeRemote = (id: string, command: string, repeats = 1) =>
+    this.req<{ ok: boolean }>(`/home/entity/${encodeURIComponent(id)}/remote`, {
+      method: "POST",
+      body: JSON.stringify({ command, repeats }),
+    });
+  homeApp = (id: string, app: string) =>
+    this.req<{ ok: boolean; title: string }>(`/home/entity/${encodeURIComponent(id)}/app`, {
+      method: "POST",
+      body: JSON.stringify({ app }),
+    });
   help = () => this.req<{ ok: boolean; repeated: boolean }>("/help", { method: "POST" });
   health = () => this.req<{ ok: boolean; model: string }>("/health");
   messages = (limit = 100) => this.req<Message[]>(`/messages?limit=${limit}`);
@@ -200,10 +469,34 @@ export class Api {
       method: "POST",
       body: JSON.stringify({ enabled }),
     });
-  chat = (text: string) =>
-    this.req<ChatReply>("/chat", { method: "POST", body: JSON.stringify({ text, channel: "app" }) });
+  chat = (text: string, attachments?: ChatAttachment[]) =>
+    this.req<ChatReply>("/chat", {
+      method: "POST",
+      body: JSON.stringify({ text, channel: "app", ...(attachments?.length ? { attachments } : {}) }),
+    });
+  chatCancel = () => this.post<{ ok: boolean; cancelled: boolean }>("/chat/cancel");
   status = () => this.req<StatusReport>("/status");
+  voiceTimings = (limit = 50) => this.req<VoiceTimings>(`/voice/timings?limit=${limit}`);
+  spending = (days = 14) => this.req<SpendingReport>(`/stats/spending?days=${days}`);
+  activeTasks = () => this.req<ActiveTasks>("/tasks/active");
+  vaultSearch = (q: string, limit = 8) =>
+    this.req<VaultHit[]>(`/vault/search?${new URLSearchParams({ q, limit: String(limit) })}`);
   speechCheck = () => this.req<SpeechCheck>("/status/speech", { method: "POST" });
+  speechPreview = async (voice = "", text = ""): Promise<Blob> => {
+    const c = this.conn();
+    let r: Response;
+    try {
+      r = await fetch(httpUrl(c, "/speech/preview"), {
+        method: "POST",
+        headers: { Authorization: `Bearer ${c.token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ voice, text }),
+      });
+    } catch {
+      throw new ApiError(0, `Сервер недоступен: ${c.server}`);
+    }
+    if (!r.ok) throw await failure(r);
+    return r.blob();
+  };
   home = () => this.req<HomeOverview>("/home");
   homeAct = (id: string, action: HomeAction, value?: number) =>
     this.req<{ ok: boolean }>(`/home/entity/${encodeURIComponent(id)}`, {
@@ -220,8 +513,10 @@ export class Api {
       method: "POST",
       body: JSON.stringify(patch),
     });
-  scenarioCreate = (body: { name: string; phrases: string[]; steps: unknown[]; without_name?: boolean }) =>
+  scenarioCreate = (body: { name: string; phrases: string[]; schedule?: string; steps: unknown[]; without_name?: boolean }) =>
     this.req<{ ok: boolean; text: string }>("/scenarios", { method: "POST", body: JSON.stringify(body) });
+  scenarioDelete = (id: string) =>
+    this.req<{ ok: boolean }>(`/scenarios/${encodeURIComponent(id)}`, { method: "DELETE" });
   scenarioPhrases = (id: string, phrases: string[], without_name?: boolean) =>
     this.req<Scenario>(`/scenarios/${encodeURIComponent(id)}/phrases`, {
       method: "POST",

@@ -4,6 +4,10 @@ const CHANNELS: Record<string, string> = {
   app: "приложение",
   api: "API",
   station: "Станция",
+  "voice-agent": "голос → агент",
+  scenario: "сценарий",
+  schedule: "расписание",
+  "code-agent": "Claude Code",
 };
 
 export const channelName = (c: string | null | undefined): string => (c ? CHANNELS[c] ?? c : "");
