@@ -134,6 +134,25 @@ class Calendars:
         more = f"\n…и ещё {len(rows) - MAX_EVENTS}" if len(rows) > MAX_EVENTS else ""
         return f"События за {period}:\n" + "\n".join(lines) + more
 
+    async def brief_today(self, now: datetime | None = None) -> str:
+        """Короткая сводка событий на сегодня для утреннего брифинга (пусто, если встреч нет)."""
+        dt = now or datetime.now()
+        begin = datetime(dt.year, dt.month, dt.day).astimezone()
+        end = begin + timedelta(days=1)
+        cals = await self.calendars()
+        items: list[tuple[datetime, str]] = []
+        for c in cals:
+            params = {"start": begin.isoformat(), "end": end.isoformat()}
+            for ev in await self._req("GET", f"/api/calendars/{quote(c['entity_id'])}", params=params) or []:
+                st, all_day = _event_start(ev)
+                title = (ev.get("summary") or "встреча").strip()
+                when = "весь день" if all_day else f"в {st:%H:%M}"
+                items.append((st, f"{when} — {title}"))
+        if not items:
+            return ""
+        items.sort(key=lambda x: x[0])
+        return "В календаре: " + "; ".join(x[1] for x in items[:5]) + "."
+
     async def add(self, summary: str, start: str, end: str = "", calendar: str = "",
                   description: str = "", location: str = "") -> str:
         summary = " ".join((summary or "").split())[:200]

@@ -32,6 +32,7 @@ class Field:
 
 MODELS = ("claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5", "claude-fable-5-1")
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
+MODES = ("normal", "focus", "guests", "night")
 
 FIELDS: tuple[Field, ...] = (
     # Ассистент
@@ -44,6 +45,14 @@ FIELDS: tuple[Field, ...] = (
           options=("23:00-08:00", "22:30-07:30", "00:00-08:00"),
           pattern=r"(([01]?\d|2[0-3]):[0-5]\d-([01]?\d|2[0-3]):[0-5]\d)?",
           hint="ЧЧ:ММ-ЧЧ:ММ (например, 23:00-08:00): фоновые реплики и напоминания идут тихо текстом, будильники звенят. Действует сразу"),
+    Field("JARVIS_MODE", "Режим работы", "Ассистент", "select", options=MODES, default="normal",
+          hint="normal — обычный; focus — работаю (без голоса в фоне и без push); guests — гости (без личного вслух); night — ночь. Действует сразу"),
+    Field("JARVIS_AGENT_SOFT_USD", "Мягкий потолок агента в день, $", "Ассистент", "number", default="0", low=0, high=500,
+          hint="После этой суммы за день чат отвечает быстрой моделью вместо полной (0 — выкл.). Действует сразу"),
+    Field("JARVIS_DAILY_DIGEST_AT", "Вечерняя выжимка в журнал (ЧЧ:ММ)", "Ассистент",
+          options=("22:30", "23:00", "23:30"),
+          pattern=r"(([01]?\d|2[0-3]):[0-5]\d)?",
+          hint="Каждый вечер записывает сводку дня в 40_Journal/ГГГГ-ММ-ДД.md (пусто — только вручную). Действует сразу"),
     Field("JARVIS_MODEL", "Модель агента", "Ассистент", options=MODELS, default="claude-sonnet-5-5",
           pattern=r"[a-z0-9][a-z0-9.\-]{2,60}"),
     Field("JARVIS_EFFORT", "Усердие агента", "Ассистент", "select", options=EFFORTS, default="medium",
@@ -87,8 +96,12 @@ FIELDS: tuple[Field, ...] = (
     Field("JARVIS_HOME_LIVE", "Живые состояния на вкладке «Дом»", "Умный дом", "bool", default="1"),
     Field("JARVIS_CONFIRM_ENTITIES", "Устройства с подтверждением", "Умный дом", "list",
           hint="По одному на строку: entity_id (switch.boiler) или слово из названия («ворота», «бойлер»). Действует сразу"),
+    Field("JARVIS_DOOR_ALERT_MIN", "Напоминать об открытой двери/окне через, мин", "Умный дом", "number",
+          default="15", low=0, high=720, hint="0 — не напоминать; датчики протечки и дыма срабатывают мгновенно всегда. Действует сразу"),
     Field("JARVIS_WEBHOOK_TOKEN", "Токен вебхука Home Assistant", "Умный дом", "secret",
           hint="Заголовок X-Jarvis-Token для POST /home/webhook (датчики протечки, дыма, двери). Действует сразу"),
+    Field("JARVIS_EXTRA_MCP", "Свои серверы MCP", "Возможности", "list",
+          hint="По одному на строку: имя=https://адрес/mcp (или имя=https://адрес/mcp|confirm — каждый вызов с подтверждением). Действует сразу"),
     # Связь
     Field("TELEGRAM_BOT_TOKEN", "Токен Telegram-бота", "Связь", "secret", hint="От @BotFather"),
     Field("TELEGRAM_ALLOWED_IDS", "Кому бот отвечает", "Связь", pattern=r"[0-9, ]*",
@@ -128,6 +141,8 @@ BY_KEY = {f.key: f for f in FIELDS}
 LIVE = frozenset({
     "JARVIS_WAKE_WORDS", "JARVIS_TTS_VOICE", "JARVIS_QUIET_HOURS",
     "JARVIS_CONFIRM_ENTITIES", "JARVIS_WEBHOOK_TOKEN",
+    "JARVIS_MODE", "JARVIS_AGENT_SOFT_USD",
+    "JARVIS_DOOR_ALERT_MIN", "JARVIS_EXTRA_MCP", "JARVIS_DAILY_DIGEST_AT",
 })
 
 

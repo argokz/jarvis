@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import contextlib
 import difflib
 import re
 import time
@@ -30,7 +31,7 @@ from claude_agent_sdk.types import StreamEvent
 
 from . import (
     agenda, browser, files, home as home_mod, music, pc, pricing, printing,
-    registry, scenarios, schedule, screen, search as vault_search_mod, tv, weather,
+    registry, rules as rules_mod, scenarios, schedule, screen, search as vault_search_mod, tv, weather,
 )
 from .config import Settings
 from .notion import Notion, NotionError
@@ -518,6 +519,8 @@ class Brain:
         self.tunes: music.Music | None = None           # задаёт ядро: музыка
         self.sky: weather.Weather | None = None          # задаёт ядро: погода
         self.tv: tv.TV | None = None                     # задаёт ядро: телевизор Android TV
+        self.panel = None                                # задаёт ядро: HomePanel (колонки, отчёт, сцены, undo)
+        self.announce = None                             # async fn(text, urgent=True) -> bool
         self.vault = settings.vault
         self.notion = Notion(settings.notion_token, settings.notion_parent) if settings.notion_token else None
         self.calendars = (agenda.Calendars(settings.hass_url, settings.hass_token, settings.calendar_default)
@@ -652,7 +655,45 @@ class Brain:
         if self.calendars:
             tools += calendar_tools(self.calendars)
         if self.s.pc_control:
-            tools += pc_tools(self.computer or pc.PC())
+            box = self.computer or pc.PC()
+            tools += pc_tools(box)
+
+            @tool("pc_system", "Состояние этого компьютера, переключение аудиовыхода и блокировка/сон. "
+                  "action: telemetry — загрузка CPU/ОЗУ/диска/температуры, заняты ли микрофон и камера, список "
+                  "аудиовыходов; set_sink — переключить звук на выход sink (id или часть названия: наушники, "
+                  "колонки, HDMI); lock — заблокировать экран; suspend — перевести ПК в сон (с подтверждением).",
+                  {"action": str, "sink": str})
+            async def pc_system(args):
+                act = str(args.get("action") or "telemetry").strip().lower()
+                try:
+                    if act == "telemetry":
+                        t = await box.telemetry()
+                        sinks_txt = ", ".join(f"{s['name']}{' (текущий)' if s['default'] else ''} [id {s['id']}]"
+                                              for s in t["sinks"]) or "нет данных"
+                        temp_txt = f", температура {t['temp_c']}°C" if t["temp_c"] is not None else ""
+                        busy_txt = ", ".join(x for x in (
+                            f"микрофон занят ({', '.join(t['mic_apps'])})" if t["mic_busy"] else "",
+                            "камера занята" if t["camera_busy"] else "",
+                        ) if x) or "микрофон и камера свободны"
+                        return _reply(
+                            f"CPU {t['cpu_pct']}%, ОЗУ {t['ram_used_gb']}/{t['ram_total_gb']} ГБ ({t['ram_pct']}%), "
+                            f"свободно на диске {t['disk_free_gb']} ГБ{temp_txt}; {busy_txt}. Аудиовыходы: {sinks_txt}."
+                        )
+                    if act == "set_sink":
+                        return _reply(await box.set_audio_sink(str(args.get("sink") or "")))
+                    if act == "suspend":
+                        if self.confirm is None or not await self.confirm.ask(
+                            "Перевести компьютер в режим сна?", "Запрошено ассистентом.", channel=channel
+                        ):
+                            return _reply("Переход в сон отменён владельцем.", is_error=True)
+                        return _reply(await box.power("suspend"))
+                    if act == "lock":
+                        return _reply(await box.power("lock"))
+                    return _reply("Неизвестное действие: нужны telemetry, set_sink, lock или suspend.", is_error=True)
+                except pc.PCError as e:
+                    return _reply(str(e), is_error=True)
+
+            tools.append(pc_system)
         if self.scheduler:
             tools += schedule_tools(self.scheduler, channel)
         if self.scenes:
@@ -663,6 +704,41 @@ class Brain:
             tools += weather_tools(self.sky)
         if self.tv and self.tv.enabled:
             tools += tv_tools(self.tv)
+        if self.panel and self.panel.enabled:
+            pan = self.panel
+
+            @tool("home_broadcast", "Произнести объявление одновременно на всех умных колонках дома и голосовых "
+                  "клиентах («позови всех к столу», «ужин готов»).", {"text": str})
+            async def home_broadcast(args):
+                phrase = str(args.get("text") or "").strip()
+                try:
+                    res = await pan.broadcast_say(phrase)
+                except Exception as e:
+                    return _reply(f"Не получилось объявить: {e}", is_error=True)
+                if self.announce:
+                    with contextlib.suppress(Exception):
+                        await self.announce(phrase, urgent=True)
+                names = ", ".join(res["speakers"]) if res["speakers"] else "голосовые клиенты"
+                return _reply(f"Объявлено ({names}): «{phrase}»")
+
+            @tool("home_report", "Сводный отчёт по дому: температура и влажность по комнатам, что сейчас включено, "
+                  "текущая мощность розеток (Вт) и какие устройства не на связи.", {})
+            async def home_report(args):
+                try:
+                    rep = await pan.report()
+                except Exception as e:
+                    return _reply(f"Отчёт по дому недоступен: {e}", is_error=True)
+                return _reply(rep["text"])
+
+            @tool("home_undo", "Отменить последнюю команду на вкладке «Дом» и вернуть прежнее состояние устройства.", {})
+            async def home_undo(args):
+                try:
+                    res = await pan.undo()
+                except Exception as e:
+                    return _reply(f"Не удалось отменить: {e}", is_error=True)
+                return _reply(f"Возвращено: {res['name']} → {res['action']}.")
+
+            tools += [home_broadcast, home_report, home_undo]
         return create_sdk_mcp_server(name="jarvis", version="1.0.0", tools=tools)
 
     # --- опции --------------------------------------------------------------
@@ -712,6 +788,18 @@ class Brain:
                     if not await confirm.ask(f"Умный дом: {short_home} ({what})?",
                                              json.dumps(inp, ensure_ascii=False), channel=channel):
                         return deny(name, "владелец не подтвердил действие с устройством")
+            elif name.startswith("mcp__"):
+                srv_name = name.split("__", 2)[1] if name.count("__") >= 2 else ""
+                if srv_name in confirm_mcp:
+                    inp = input_data.get("tool_input") or {}
+                    if confirm is None:
+                        return deny(name, f"внешний сервер MCP «{srv_name}» требует подтверждения")
+                    if not await confirm.ask(
+                        f"Вызвать внешний MCP ({srv_name}): {name.split('__', 2)[-1]}?",
+                        json.dumps(inp, ensure_ascii=False),
+                        channel=channel,
+                    ):
+                        return deny(name, "владелец не подтвердил вызов внешнего MCP")
             self._emit(user_id, channel, phase="tool", tool=name.removeprefix("mcp__jarvis__"), label=tool_label(name))
             return {}
 
@@ -750,6 +838,9 @@ class Brain:
                 journal(f"умный дом, {name.removeprefix('mcp__home__')}: {inp} ({channel})")
             return {}
 
+        extra_servers = rules_mod.parse_extra_mcp(self.s.extra_mcp)
+        confirm_mcp = {srv["name"] for srv in extra_servers if srv["confirm"]}
+
         servers: dict = {"jarvis": self._tools_server(channel, user_id)}
         allowed = [*FILE_TOOLS, "mcp__jarvis__*"]
         if self.s.github_token:
@@ -766,6 +857,9 @@ class Brain:
                 "headers": {"Authorization": f"Bearer {self.s.hass_token}"},
             }
             allowed.append("mcp__home__*")
+        for srv in extra_servers:
+            servers[srv["name"]] = {"type": "http", "url": srv["url"]}
+            allowed.append(f"mcp__{srv['name']}__*")
 
         return ClaudeAgentOptions(
             model=self.s.model,

@@ -51,6 +51,9 @@ class Settings:
     # Потолок расходов за день на агента и быструю модель вместе (0 — без потолка): защита от цикла,
     # который часами гоняет модель
     daily_budget_usd: float = field(default_factory=lambda: float(os.getenv("JARVIS_DAILY_BUDGET_USD", "10")))
+    agent_soft_usd: float = field(default_factory=lambda: _num("JARVIS_AGENT_SOFT_USD", 0.0))
+    mode: str = field(default_factory=lambda: os.getenv("JARVIS_MODE", "normal").strip() or "normal")
+    daily_digest_at: str = field(default_factory=lambda: os.getenv("JARVIS_DAILY_DIGEST_AT", "").strip())
     # Пауза в разговоре, после которой агент начинает новую сессию (минуты; 0 — не начинать). Кэш запроса живёт
     # пять минут: после паузы вся накопленная переписка оплачивается заново, и чем длиннее сессия, тем дороже ход.
     session_idle: float = field(default_factory=lambda: float(os.getenv("JARVIS_SESSION_IDLE_MIN", "30")) * 60)
@@ -164,7 +167,9 @@ class Settings:
     home_live: bool = field(default_factory=lambda: os.getenv("JARVIS_HOME_LIVE", "1").strip().lower()
                             in ("1", "true", "yes", "on"))
     confirm_entities: tuple[str, ...] = field(default_factory=lambda: _items(os.getenv("JARVIS_CONFIRM_ENTITIES", "")))
+    door_alert_min: float = field(default_factory=lambda: _num("JARVIS_DOOR_ALERT_MIN", 15.0))
     webhook_token: str = field(default_factory=lambda: os.getenv("JARVIS_WEBHOOK_TOKEN", "").strip())
+    extra_mcp: tuple[str, ...] = field(default_factory=lambda: _items(os.getenv("JARVIS_EXTRA_MCP", "")))
     # Сторож: раз в столько минут опрашивать серверы речи и Home Assistant и сообщать о поломке (0 — не опрашивать)
     watch_min: float = field(default_factory=lambda: float(os.getenv("JARVIS_WATCH_MIN", "5") or 0))
     # Резервная копия vault и базы: папка (пусто — не делать), сколько архивов хранить, раз во сколько часов

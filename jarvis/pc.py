@@ -10,8 +10,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import os
 import re
 import shutil
+import time
 from pathlib import Path
 from urllib.parse import quote_plus, urlsplit
 
@@ -378,3 +380,163 @@ class PC:
         self._open("https://www.youtube.com/watch?v=" + found[1])
         channel = found[3] if found[3] not in ("", "NA") else ""
         return f"Открыл на YouTube: {found[2]}" + (f" (канал {channel})" if channel else "")
+
+    # --- телеметрия, аудиовыходы и питание ----------------------------------
+    _cpu_prev: tuple[int, int] | None = None
+
+    @classmethod
+    def _read_cpu_stat(cls) -> tuple[int, int] | None:
+        with contextlib.suppress(OSError, ValueError, IndexError):
+            parts = Path("/proc/stat").read_text(encoding="utf-8").splitlines()[0].split()[1:]
+            nums = [int(x) for x in parts]
+            idle = nums[3] + (nums[4] if len(nums) > 4 else 0)
+            return sum(nums), idle
+        return None
+
+    async def _cpu_percent(self) -> float:
+        cur = self._read_cpu_stat()
+        if cur is None:
+            return 0.0
+        prev = PC._cpu_prev
+        if prev is None or cur[0] <= prev[0]:
+            PC._cpu_prev = cur
+            await asyncio.sleep(0.06)
+            nxt = self._read_cpu_stat()
+            if nxt is None or nxt[0] <= cur[0]:
+                return 0.0
+            prev, cur = cur, nxt
+        PC._cpu_prev = cur
+        total_d = cur[0] - prev[0]
+        idle_d = cur[1] - prev[1]
+        return round(max(0.0, min(100.0, (1.0 - idle_d / total_d) * 100.0)), 1) if total_d > 0 else 0.0
+
+    @staticmethod
+    def _mem_info() -> tuple[float, float, float]:
+        info: dict[str, int] = {}
+        with contextlib.suppress(OSError):
+            for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+                if ":" in line:
+                    k, rest = line.split(":", 1)
+                    nums = rest.strip().split()
+                    if nums and nums[0].isdigit():
+                        info[k] = int(nums[0])
+        total_kb = info.get("MemTotal", 0)
+        avail_kb = info.get("MemAvailable", info.get("MemFree", 0))
+        if total_kb <= 0:
+            return 0.0, 0.0, 0.0
+        used_kb = max(0, total_kb - avail_kb)
+        return (
+            round(used_kb / total_kb * 100.0, 1),
+            round(used_kb / (1024 * 1024), 1),
+            round(total_kb / (1024 * 1024), 1),
+        )
+
+    @staticmethod
+    def _cpu_temp() -> float | None:
+        candidates: list[float] = []
+        for pattern in ("/sys/class/hwmon/hwmon*/temp*_input", "/sys/class/thermal/thermal_zone*/temp"):
+            for p in Path("/").glob(pattern.lstrip("/")):
+                with contextlib.suppress(OSError, ValueError):
+                    val = int(p.read_text(encoding="utf-8").strip()) / 1000.0
+                    if 10.0 <= val <= 115.0:
+                        candidates.append(val)
+        return round(max(candidates), 1) if candidates else None
+
+    @staticmethod
+    def _camera_busy() -> bool:
+        """Проверяет, держит ли какой-либо процесс текущего пользователя открытым /dev/video*."""
+        uid = os.getuid() if hasattr(os, "getuid") else -1
+        for proc_dir in Path("/proc").iterdir() if Path("/proc").is_dir() else ():
+            if not proc_dir.name.isdigit():
+                continue
+            with contextlib.suppress(OSError):
+                if uid >= 0 and proc_dir.stat().st_uid != uid:
+                    continue
+                fd_dir = proc_dir / "fd"
+                for fd in fd_dir.iterdir():
+                    with contextlib.suppress(OSError):
+                        target = os.readlink(fd)
+                        if target.startswith("/dev/video"):
+                            return True
+        return False
+
+    async def audio_sinks(self) -> tuple[list[dict], list[str]]:
+        """Возвращает (список аудиовыходов [{id, name, default}], список программ с открытым микрофоном)."""
+        try:
+            nodes = json.loads(await self._run("pw-dump"))
+        except (PCError, ValueError):
+            return [], []
+        if not isinstance(nodes, list):
+            return [], []
+        default_sink_name = ""
+        for item in nodes:
+            if item.get("type") == "PipeWire:Interface:Metadata":
+                for m in item.get("metadata") or ():
+                    if isinstance(m, dict) and m.get("key") == "default.audio.sink":
+                        val = m.get("value")
+                        default_sink_name = str(val.get("name") if isinstance(val, dict) else val or "")
+        sinks: list[dict] = []
+        mic_apps: list[str] = []
+        for item in nodes:
+            if item.get("type") != "PipeWire:Interface:Node":
+                continue
+            info = item.get("info") or {}
+            props = info.get("props") or {}
+            mclass = props.get("media.class")
+            if mclass == "Audio/Sink":
+                node_name = str(props.get("node.name") or "")
+                desc = str(props.get("node.description") or props.get("node.nick") or node_name or item.get("id"))
+                sinks.append({
+                    "id": str(item["id"]),
+                    "name": desc,
+                    "default": bool(default_sink_name and node_name == default_sink_name),
+                })
+            elif mclass == "Stream/Input/Audio" and info.get("state") == "running":
+                app_name = str(props.get("application.name") or props.get("node.name") or "")
+                binary = str(props.get("application.process.binary") or "")
+                if "jarvis" not in f"{app_name} {binary}".lower():
+                    mic_apps.append(app_name or binary or "микрофон")
+        return sinks, mic_apps
+
+    async def set_audio_sink(self, sink_id: str) -> str:
+        clean_id = sink_id.strip()
+        if not clean_id.isdigit():
+            sinks, _ = await self.audio_sinks()
+            matched = next((s for s in sinks if clean_id.lower() in s["name"].lower()), None)
+            if not matched:
+                raise PCError(f"аудиовыход «{sink_id}» не найден")
+            clean_id = matched["id"]
+        await self._run("wpctl", "set-default", clean_id)
+        return f"Аудиовыход переключён (id {clean_id})."
+
+    async def power(self, action: str) -> str:
+        act = action.strip().lower()
+        if act == "lock":
+            await self._run("loginctl", "lock-session")
+            return "Экран компьютера заблокирован."
+        if act == "suspend":
+            await self._run("systemctl", "suspend")
+            return "Компьютер переведён в режим сна."
+        raise PCError("power: допустимы lock (заблокировать) или suspend (сон)")
+
+    async def telemetry(self) -> dict:
+        cpu_pct, (sinks, mic_apps) = await asyncio.gather(self._cpu_percent(), self.audio_sinks())
+        ram_pct, ram_used_gb, ram_total_gb = self._mem_info()
+        disk_free_gb = 0.0
+        with contextlib.suppress(OSError):
+            disk_free_gb = round(shutil.disk_usage("/").free / (1024 ** 3), 1)
+        cam_busy = await asyncio.to_thread(self._camera_busy)
+        return {
+            "enabled": True,
+            "ts": round(time.time(), 1),
+            "cpu_pct": cpu_pct,
+            "ram_pct": ram_pct,
+            "ram_used_gb": ram_used_gb,
+            "ram_total_gb": ram_total_gb,
+            "disk_free_gb": disk_free_gb,
+            "temp_c": self._cpu_temp(),
+            "mic_busy": bool(mic_apps),
+            "mic_apps": mic_apps,
+            "camera_busy": cam_busy,
+            "sinks": sinks,
+        }

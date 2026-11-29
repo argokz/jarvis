@@ -18,7 +18,7 @@ from fastapi.responses import PlainTextResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import music, overrides, pc, registry, search as vault_search, tv, weather
+from . import memory as memory_mod, music, overrides, pc, pricing, registry, rules as rules_mod, search as vault_search, tv, weather
 from .access import ROLES, Access, AccessError
 from .agent import Brain
 from .coderun import CodeError, CodeRunner
@@ -63,6 +63,7 @@ store = Store(settings.db)
 access = Access(store.db)
 bus = EventBus()
 notifier = Notifier(settings.ntfy_url, settings.ntfy_topic, settings.ntfy_token)
+notifier.focus_mode = lambda: settings.mode == "focus"
 confirms = Confirmations(bus, notifier, store)
 scheduler = Scheduler(store, notifier, bus)
 brain = Brain(settings, store, confirms, scheduler=scheduler)
@@ -93,14 +94,15 @@ computer = pc.PC(player=tunes.player) if settings.pc_control else None
 television = tv.TV(settings.hass_url, settings.hass_token, settings.tv_entity) if settings.hass_url and settings.hass_token else None
 sky = weather.Weather(settings.weather_place)  # пустой город — погоды нет
 scenarios = Scenarios(settings.vault, store, home=home, computer=computer, scheduler=scheduler, brain=brain,
-                      notifier=notifier, confirm=confirms, tunes=tunes, sky=sky, tv=television)
+                      notifier=notifier, confirm=confirms, tunes=tunes, sky=sky, tv=television,
+                      calendars=brain.calendars, mode_fn=lambda: settings.mode)
 scenarios.journal = brain.journal_note
 brain.scenes, brain.computer, brain.tunes, brain.sky, brain.tv = scenarios, computer, tunes, sky, television
 router = VoiceRouter(settings, brain, store, notifier, home=home, computer=computer, scheduler=scheduler,
                      scenes=scenarios, tunes=tunes, sky=sky, tv=television)
 voice = VoiceService(router, speech, scheduler, WakeWords(settings.wake_list), scenarios,
                      player=tunes.player if tunes.sources else None, computer=computer,
-                     duck=settings.media_duck, quiet_hours=settings.quiet_hours)
+                     duck=settings.media_duck, quiet_hours=settings.quiet_hours, mode=settings.mode)
 router.announce = voice.announce  # результат долгой задачи — вслух, когда готов
 scenarios.announce = voice.announce
 scheduler.sinks.append(voice.on_alert)
@@ -108,6 +110,19 @@ scheduler.has_voice = lambda: bool(voice.sessions)
 scheduler.hooks.append(scenarios.tick)
 panel = Panel(settings.hass_url, settings.hass_token)
 panel.changed = home.invalidate  # открыли ассистенту, переименовали, дали имя для голоса — голос видит это сразу
+brain.panel, brain.announce = panel, voice.announce
+home_rules = rules_mod.HomeRules(
+    store, bus, notifier=notifier, announce=voice.announce, door_min_fn=lambda: settings.door_alert_min,
+)
+daily_digest = memory_mod.DailyDigest(settings.vault, store, at_fn=lambda: settings.daily_digest_at)
+scheduler.hooks.append(home_rules.tick)
+scheduler.hooks.append(daily_digest.tick)
+
+
+def _on_home_live(ev: dict) -> None:
+    bus.publish(ev)
+    if isinstance(ev.get("item"), dict):
+        asyncio.get_running_loop().create_task(home_rules.inspect_item(ev["item"]))
 backup = Backup(settings.vault, settings.db, settings.backup_dir, settings.backup_keep, settings.backup_hours)
 status = Status(settings, store, speech, home, tunes, scenarios, scheduler, voice, notifier, web=brain.web,
                 backup=backup)
@@ -153,7 +168,7 @@ async def lifespan(app: FastAPI):
     if backup.enabled:
         side.append(asyncio.create_task(backup.run()))
     if panel.enabled and settings.home_live:
-        side.append(asyncio.create_task(panel.live(bus.publish)))
+        side.append(asyncio.create_task(panel.live(_on_home_live)))
     log.info("сторож: %s; резервная копия: %s", f"раз в {settings.watch_min:g} мин" if side and settings.watch_min > 0
              else "выключен", backup.target or "выключена")
     await runner.recover()  # оборванные запуски — interrupted, карточки на проверке — заново
@@ -396,6 +411,29 @@ async def speech_preview(body: SpeechPreviewIn, user: str = Depends(auth)):
     return Response(content=pcm_to_wav(pcm, speech.tts_rate), media_type="audio/wav")
 
 
+class ModeIn(BaseModel):
+    mode: str
+
+
+@app.get("/mode")
+async def mode_get(user: str = Depends(auth)):
+    return {"mode": settings.mode, "modes": list(overrides.MODES)}
+
+
+@app.post("/mode")
+async def mode_post(body: ModeIn, user: str = Depends(auth)):
+    m = body.mode.strip().lower()
+    if m not in overrides.MODES:
+        raise HTTPException(400, f"неизвестный режим: {m}")
+    with contextlib.suppress(Exception):
+        overrides.save({"JARVIS_MODE": m})
+    object.__setattr__(settings, "mode", m)
+    voice.mode = m
+    store.log(user, "app", "tool", "mode_set", {"mode": m})
+    bus.publish({"type": "mode", "mode": m})
+    return {"ok": True, "mode": m}
+
+
 @app.post("/chat")
 async def chat(body: ChatIn, user: str = Depends(auth)):
     if not body.text.strip() and not body.attachments:
@@ -404,6 +442,14 @@ async def chat(body: ChatIn, user: str = Depends(auth)):
         scene = await scenarios.handle(user, body.text, body.channel)  # фраза сценария — без модели
         if scene is not None:
             return {"text": scene, "session_id": None, "cost_usd": None, "is_error": False}
+        if (
+            settings.agent_soft_usd > 0
+            and pricing.over_daily(store, settings.agent_soft_usd)
+            and not pricing.over_daily(store, settings.daily_budget_usd)
+        ):
+            fast_reply = "".join([c async for c in router.respond(user, body.text, channel=body.channel)]).strip()
+            note = "\n\n_(Мягкий дневной лимит агента исчерпан — ответила быстрая модель)_"
+            return {"text": (fast_reply or "Готово.") + note, "session_id": None, "cost_usd": None, "is_error": False}
     try:
         files = [a.model_dump() for a in body.attachments] if body.attachments else None
         r = await brain.ask(user, body.text, channel=body.channel, attachments=files)
@@ -445,6 +491,46 @@ async def voice_timings(limit: int = 50, user: str = Depends(auth)):
     return store.timings(min(max(limit, 1), 500))
 
 
+class PcSinkIn(BaseModel):
+    sink_id: str
+
+
+class PcPowerIn(BaseModel):
+    action: str  # "lock" | "suspend"
+
+
+@app.get("/pc/telemetry")
+async def pc_telemetry_get(user: str = Depends(auth)):
+    """Загрузка CPU/ОЗУ/диска/температуры, микрофон/камера и список аудиовыходов этого ПК."""
+    if computer is None:
+        return {"enabled": False}
+    return await computer.telemetry()
+
+
+@app.post("/pc/audio-output")
+async def pc_audio_output_post(body: PcSinkIn, user: str = Depends(auth)):
+    if computer is None:
+        raise HTTPException(409, "управление компьютером выключено (JARVIS_PC_CONTROL)")
+    try:
+        msg = await computer.set_audio_sink(body.sink_id)
+    except pc.PCError as e:
+        raise HTTPException(400, str(e)) from e
+    store.log(user, "app", "tool", "pc_audio_output", {"sink_id": body.sink_id})
+    return {"ok": True, "text": msg}
+
+
+@app.post("/pc/power")
+async def pc_power_post(body: PcPowerIn, user: str = Depends(auth)):
+    if computer is None:
+        raise HTTPException(409, "управление компьютером выключено (JARVIS_PC_CONTROL)")
+    store.log(user, "app", "tool", "pc_power", {"action": body.action})
+    try:
+        msg = await computer.power(body.action)
+    except pc.PCError as e:
+        raise HTTPException(400, str(e)) from e
+    return {"ok": True, "text": msg}
+
+
 @app.get("/stats/spending")
 async def stats_spending(days: int = 14, user: str = Depends(auth)):
     """Расходы по дням, моделям/контурам, каналам и доле попаданий в кэш."""
@@ -459,6 +545,14 @@ async def tasks_active(user: str = Depends(auth)):
         "scenarios": sorted(scenarios._running),
         "code_runs": runner.active(),
     }
+
+
+@app.post("/memory/digest")
+async def memory_digest_post(user: str = Depends(auth)):
+    """Сформировать и записать раздел `## Итоги дня` в сегодняшнюю заметку `40_Journal/YYYY-MM-DD.md`."""
+    res = await asyncio.to_thread(daily_digest.build_and_save)
+    store.log(user, "app", "tool", "memory_digest", {"file": res["file"], "turns": res["turns"]})
+    return res
 
 
 @app.get("/vault/search")
@@ -672,6 +766,54 @@ async def home_webhook(
     return {"ok": True, "announced": announced, "scenario_text": scenario_text}
 
 
+class SceneCaptureIn(BaseModel):
+    name: str
+    area: str = ""
+    phrases: list[str] = []
+
+
+@app.get("/home/report")
+async def home_report_get(who: dict = Depends(household)):
+    """Сводка по дому: климат по комнатам, включённые приборы, ватты и оффлайн-устройства."""
+    return await _panel(panel.report())
+
+
+@app.post("/home/broadcast")
+async def home_broadcast_post(body: SayIn, who: dict = Depends(household)):
+    """Объявить фразу на всех говорящих колонках дома и голосовых клиентах."""
+    res = await _panel(panel.broadcast_say(body.text))
+    with contextlib.suppress(Exception):
+        await voice.announce(body.text.strip()[:300], urgent=True)
+    store.log(who["key"], "app", "tool", "home_broadcast", {"text": body.text[:300], "by": who["name"]})
+    return res
+
+
+@app.post("/home/undo")
+async def home_undo_post(who: dict = Depends(household)):
+    """Вернуть прежнее состояние последнего переключённого устройства."""
+    res = await _panel(panel.undo())
+    store.log(who["key"], "app", "tool", "home_undo", {**res, "by": who["name"]})
+    return res
+
+
+@app.post("/home/scenes/capture")
+async def home_scene_capture(body: SceneCaptureIn, user: str = Depends(auth)):
+    """Сохранить текущее состояние комнаты (или дома) как голосовой сценарий."""
+    steps = await _panel(panel.scene_steps(body.area))
+    clean_name = body.name.strip()
+    phrases = [p.strip() for p in body.phrases if p.strip()] or [f"сцена {clean_name.lower()}"]
+    try:
+        text = await scenarios.save(
+            {"name": clean_name, "phrases": phrases, "steps": steps},
+            channel="app",
+            by_owner=True,
+        )
+    except ScenarioError as e:
+        raise HTTPException(400, str(e)) from e
+    store.log(user, "app", "tool", "scenario_save", {"name": clean_name, "phrases": phrases, "area": body.area})
+    return {"ok": True, "text": text, "steps_count": len(steps)}
+
+
 @app.post("/home/entity/{entity_id}/say")
 async def home_say(entity_id: str, body: SayIn, who: dict = Depends(household)):
     """Произнести текст на колонке (Яндекс Станция)."""
@@ -757,6 +899,23 @@ async def settings_put(body: SettingsIn, user: str = Depends(auth)):
         object.__setattr__(settings, "confirm_entities", items)
     if "JARVIS_WEBHOOK_TOKEN" in changed:
         object.__setattr__(settings, "webhook_token", overrides.take_live("JARVIS_WEBHOOK_TOKEN").strip())
+    if "JARVIS_MODE" in changed:
+        new_mode = overrides.take_live("JARVIS_MODE") or "normal"
+        object.__setattr__(settings, "mode", new_mode)
+        voice.mode = new_mode
+        bus.publish({"type": "mode", "mode": new_mode})
+    if "JARVIS_AGENT_SOFT_USD" in changed:
+        raw_soft = overrides.take_live("JARVIS_AGENT_SOFT_USD")
+        object.__setattr__(settings, "agent_soft_usd", float(raw_soft or 0))
+    if "JARVIS_DOOR_ALERT_MIN" in changed:
+        raw_door = overrides.take_live("JARVIS_DOOR_ALERT_MIN")
+        object.__setattr__(settings, "door_alert_min", float(raw_door or 0))
+    if "JARVIS_EXTRA_MCP" in changed:
+        raw_mcp = overrides.take_live("JARVIS_EXTRA_MCP")
+        items_mcp = tuple(x.strip() for x in raw_mcp.replace("\n", ";").split(";") if x.strip())
+        object.__setattr__(settings, "extra_mcp", items_mcp)
+    if "JARVIS_DAILY_DIGEST_AT" in changed:
+        object.__setattr__(settings, "daily_digest_at", overrides.take_live("JARVIS_DAILY_DIGEST_AT").strip())
     return {**overrides.describe(), "changed": changed}
 
 

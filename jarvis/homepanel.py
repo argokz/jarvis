@@ -164,6 +164,8 @@ class Panel:
         # что показываем на вкладке: сущность → (запись реестра, устройство, комната, открыта ли ассистенту);
         # по нему событие об изменении состояния превращается в строку вкладки без нового опроса реестров
         self._index: dict[str, tuple[dict, dict, str, bool]] = {}
+        self._items: dict[str, dict] = {}
+        self._undo_stack: list[dict] = []
         self.live_ok = False  # подписка на изменения сейчас установлена
         self._inflight: asyncio.Task | None = None  # общий запрос снимка, если несколько окон спросили сразу
 
@@ -244,6 +246,7 @@ class Panel:
                 items.append(made)
                 index[state["entity_id"]] = known
         self._index = index
+        self._items = {i["entity_id"]: i for i in items}
         items.sort(key=lambda i: (i["area"] == "", i["area"], not i["control"], i["secondary"], i["name"].lower()))
         used: dict[str, int] = {}  # служба производителя → сколько её строк на вкладке
         for i in items:
@@ -270,8 +273,146 @@ class Panel:
 
     async def act(self, entity_id: str, action: str, value=None) -> dict:
         domain, service, data = service_call(entity_id, action, value)
+        prev = self._items.get(entity_id)
+        rev = self._reverse_step(entity_id, domain, action, prev)
         await self._rest("POST", f"/api/services/{domain}/{service}", json=data)
+        if rev is not None:
+            self._undo_stack.append(rev)
+            if len(self._undo_stack) > 10:
+                self._undo_stack.pop(0)
         return {"ok": True, "service": f"{domain}.{service}"}
+
+    @staticmethod
+    def _reverse_step(entity_id: str, domain: str, action: str, prev: dict | None) -> dict | None:
+        if domain in ("scene", "script", "button"):
+            return None
+        name = (prev or {}).get("name") or entity_id
+        if action == "toggle" and domain not in NO_TOGGLE:
+            if prev is not None and prev.get("on") is not None:
+                return {"entity_id": entity_id, "name": name, "action": "on" if prev["on"] else "off", "value": None}
+            return {"entity_id": entity_id, "name": name, "action": "toggle", "value": None}
+        if action in ("on", "off") and prev is not None and prev.get("on") is not None:
+            return {"entity_id": entity_id, "name": name, "action": "on" if prev["on"] else "off", "value": None}
+        if action in ("brightness", "volume", "temperature", "position") and prev is not None:
+            if prev.get(action) is not None:
+                return {"entity_id": entity_id, "name": name, "action": action, "value": prev[action]}
+            if action == "brightness" and prev.get("on") is False:
+                return {"entity_id": entity_id, "name": name, "action": "off", "value": None}
+        return None
+
+    async def undo(self) -> dict:
+        """Отменить последнюю команду вкладки «Дом», вернув прежнее состояние устройства."""
+        if not self._undo_stack:
+            raise PanelError("нет недавней команды, которую можно отменить")
+        step = self._undo_stack.pop()
+        domain, service, data = service_call(step["entity_id"], step["action"], step["value"])
+        await self._rest("POST", f"/api/services/{domain}/{service}", json=data)
+        return {"ok": True, "entity_id": step["entity_id"], "name": step["name"], "action": step["action"]}
+
+    async def broadcast_say(self, text: str) -> dict:
+        """Произнести объявление сразу на всех говорящих колонках дома."""
+        phrase = clean(text, 300, "фраза")
+        if not phrase:
+            raise PanelError("нечего говорить")
+        if not self._items and self.enabled:
+            await self.overview()
+        speakers = [i for i in self._items.values() if i.get("speaks") and i.get("available")]
+        if speakers:
+            await asyncio.gather(*(
+                self._rest(
+                    "POST", "/api/services/media_player/play_media",
+                    json={"entity_id": s["entity_id"], "media_content_type": "text", "media_content_id": phrase},
+                )
+                for s in speakers
+            ), return_exceptions=True)
+        return {"ok": True, "speakers": [s["name"] for s in speakers], "count": len(speakers)}
+
+    async def scene_steps(self, area: str = "") -> list[dict]:
+        """Собрать шаги сценария по текущему состоянию открытых ассистенту устройств комнаты (или дома)."""
+        if not self._items:
+            await self.overview()
+        want_area = area.strip()
+        steps: list[dict] = []
+        for i in self._items.values():
+            if not i["control"] or i["secondary"] or not i["available"]:
+                continue
+            if want_area and i["area"] != want_area:
+                continue
+            if not want_area and not i["exposed"]:
+                continue
+            dom = i["domain"]
+            target = {"name": i["name"], "area": i["area"]} if i["area"] else i["name"]
+            if dom == "remote":
+                steps.append({"tv": "power_on" if i["on"] else "power_off"})
+            elif dom == "light" and i["exposed"]:
+                if i["on"] and i.get("dimmable") and i.get("brightness"):
+                    args = {"tool": "HassLightSet", "name": i["name"], "brightness": i["brightness"]}
+                    if i["area"]:
+                        args["area"] = i["area"]
+                    steps.append({"home": args})
+                else:
+                    steps.append({"on" if i["on"] else "off": target})
+            elif dom in ("switch", "fan", "humidifier", "input_boolean", "cover") and i["exposed"] and i["on"] is not None:
+                steps.append({"on" if i["on"] else "off": target})
+            if len(steps) >= 20:
+                break
+        if not steps:
+            where = f"в комнате «{want_area}»" if want_area else "в доме"
+            raise PanelError(f"{where} нет открытых голосовому ассистенту устройств для сохранения сцены")
+        return steps
+
+    async def report(self) -> dict:
+        """Сводный отчёт по дому: температура/влажность, включённые устройства, потребление розеток и сбои."""
+        full = await self.overview()
+        items = full["items"]
+        climate_by_room: dict[str, list[str]] = {}
+        power_w = 0.0
+        has_power = False
+        for i in items:
+            if not i["available"] or i["control"]:
+                continue
+            if i["kind"] in ("temperature", "humidity") and i["state"]:
+                room_name = i["area"] or "Дом"
+                climate_by_room.setdefault(room_name, []).append(f"{i['state']} {i['unit']}".strip())
+            elif i["kind"] == "power":
+                try:
+                    val = float(str(i["state"]).replace(",", "."))
+                except ValueError:
+                    continue
+                unit = i["unit"].lower()
+                power_w += val * 1000.0 if unit in ("kw", "квт") else val
+                has_power = True
+
+        active = [
+            {"entity_id": i["entity_id"], "name": i["name"], "area": i["area"], "domain": i["domain"]}
+            for i in items if i["control"] and not i["secondary"] and i["available"] and i["on"]
+        ]
+        offline = [
+            {"entity_id": i["entity_id"], "name": i["name"], "area": i["area"]}
+            for i in items if not i["secondary"] and not i["available"]
+        ]
+
+        parts: list[str] = []
+        if climate_by_room:
+            parts.append("Климат: " + "; ".join(f"{r} — {', '.join(vals[:3])}" for r, vals in climate_by_room.items()) + ".")
+        if active:
+            shown = ", ".join(f"{a['name']}" + (f" ({a['area']})" if a["area"] else "") for a in active[:8])
+            more = f" и ещё {len(active) - 8}" if len(active) > 8 else ""
+            parts.append(f"Включено ({len(active)}): {shown}{more}.")
+        else:
+            parts.append("Сейчас все основные приборы и свет выключены.")
+        if has_power:
+            parts.append(f"Текущая мощность розеток: {round(power_w)} Вт.")
+        if offline:
+            parts.append("Не на связи: " + ", ".join(o["name"] for o in offline[:5]) + ".")
+
+        return {
+            "climate": [{"area": r, "readings": vals} for r, vals in climate_by_room.items()],
+            "active": active,
+            "offline": offline,
+            "power_w": round(power_w, 1) if has_power else None,
+            "text": " ".join(parts),
+        }
 
     async def expose(self, entity_id: str, exposed: bool) -> dict:
         """Открыть или закрыть сущность голосовому ассистенту: от этого зависит, чем можно управлять голосом."""
@@ -412,6 +553,8 @@ class Panel:
                         if known is None:
                             continue  # то, чего на вкладке нет: сотни служебных датчиков
                         made = item(new, *known) if new else None
+                        if made:
+                            self._items[made["entity_id"]] = made
                         publish({"type": "home", "item": made} if made else {"type": "home", "reload": True})
             except asyncio.CancelledError:
                 raise

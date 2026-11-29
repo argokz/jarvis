@@ -34,7 +34,7 @@ from pathlib import Path
 
 import frontmatter
 
-from . import music, pc, schedule, tv as tv_mod, wake
+from . import music, pc, registry, schedule, tv as tv_mod, wake
 
 log = logging.getLogger("jarvis.scenarios")
 
@@ -429,13 +429,16 @@ def describe(sc: Scenario) -> str:
 
 class Scenarios:
     def __init__(self, vault: Path, store, home=None, computer=None, scheduler=None, brain=None, notifier=None,
-                 confirm=None, clock=time.time, user: str = "owner", tunes=None, sky=None, tv=None):
+                 confirm=None, clock=time.time, user: str = "owner", tunes=None, sky=None, tv=None,
+                 calendars=None, mode_fn=lambda: "normal"):
         self.vault, self.store, self.user, self.clock = vault, store, user, clock
         self.home, self.computer, self.scheduler, self.brain = home, computer, scheduler, brain
         self.notifier, self.confirm = notifier, confirm
         self.tunes = tunes     # music.Music или None
         self.sky = sky         # weather.Weather или None
         self.tv = tv           # tv.TV или None
+        self.calendars = calendars
+        self.mode_fn = mode_fn
         self.announce = None   # async fn(фраза) -> bool: произнести на голосовых клиентах; False — некому
         self.journal = None    # fn(строка): дневной журнал в vault
         self._sig: list | None = None
@@ -603,7 +606,7 @@ class Scenarios:
         raise ScenarioError(f"неизвестный шаг «{kind}»")
 
     async def brief(self) -> str:
-        """Сводка дня без модели: приветствие, дата, погода, напоминания и будильники до конца суток."""
+        """Сводка дня без модели: приветствие, дата, погода, календарь, напоминания и активные проекты."""
         now = datetime.fromtimestamp(self.clock())
         greet = ("Доброе утро" if 4 <= now.hour < 12 else "Добрый день" if 12 <= now.hour < 17
                  else "Добрый вечер" if 17 <= now.hour < 23 else "Доброй ночи")
@@ -614,6 +617,13 @@ class Scenarios:
             except Exception as e:  # noqa: BLE001 — без погоды сводка всё равно нужна
                 log.warning("сводка: погода: %s", e)
                 parts.append("Погоду узнать не удалось.")
+        if self.mode_fn() == "guests":
+            return " ".join(parts)
+        if self.calendars is not None:
+            with contextlib.suppress(Exception):
+                cal_line = await self.calendars.brief_today(now)
+                if cal_line:
+                    parts.append(cal_line)
         if self.scheduler is not None:
             end = (now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)).timestamp()
             today = [i for i in self.scheduler.active()
@@ -624,6 +634,11 @@ class Scenarios:
                 what = i["text"] or ("будильник" if i["kind"] == "alarm" else "напоминание")
                 items.append(f"в {at} — {what}")
             parts.append(("На сегодня: " + "; ".join(items) + ".") if items else "Напоминаний на сегодня нет.")
+        with contextlib.suppress(Exception):
+            active_proj = [p for p in registry.load_projects(self.vault) if p.get("status") == "active"]
+            if active_proj:
+                names = ", ".join(str(p.get("title") or p.get("name") or p.get("id")) for p in active_proj[:3])
+                parts.append(f"Активных проектов: {len(active_proj)} ({names}).")
         return " ".join(parts)
 
     async def execute(self, sc: Scenario, channel: str, agent: bool = False) -> str:

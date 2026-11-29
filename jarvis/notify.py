@@ -15,6 +15,7 @@ class Notifier:
         self._chats: list[int] = []
         self.ntfy_url, self.ntfy_topic, self.ntfy_token = ntfy_url.rstrip("/"), ntfy_topic, ntfy_token
         self._http = client
+        self.focus_mode = lambda: False  # в режиме «работаю» обычные push на телефон не шлются (только срочные priority>=5)
 
     def use_telegram(self, bot, chat_ids) -> None:
         self._bot, self._chats = bot, list(chat_ids)
@@ -44,6 +45,8 @@ class Notifier:
         if not self.available:
             log.info("уведомление некуда отправить: %s", text[:200])
         await self._telegram(text)
+        if priority < 5 and self.focus_mode():
+            return
         if private:
             where = "в Telegram" if self.telegram else "в приложении Jarvis"
             await self._push(f"Подробности — {where}.", title, priority, ["robot"])

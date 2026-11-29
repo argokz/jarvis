@@ -138,9 +138,11 @@ def in_quiet_hours(spec: str, now: datetime | None = None) -> bool:
 
 class VoiceService:
     def __init__(self, router: VoiceRouter, speech: SpeechKit, scheduler=None, wake: WakeWords | None = None,
-                 scenarios=None, player=None, computer=None, duck: float = 0.0, quiet_hours: str = ""):
+                 scenarios=None, player=None, computer=None, duck: float = 0.0, quiet_hours: str = "",
+                 mode: str = "normal"):
         self.router, self.speech, self.scheduler, self.scenarios = router, speech, scheduler, scenarios
         self.quiet_hours = quiet_hours
+        self.mode = mode
         self.player = player  # music.Player или None: музыка, которую надо заглушать на время разговора
         # pc.PC и во сколько раз приглушать браузеры и плееры (видео), пока ассистент слушает и говорит
         self.computer, self.duck = (computer, duck) if computer is not None and 0 < duck < 1 else (None, 0.0)
@@ -172,7 +174,7 @@ class VoiceService:
         self._tell("mics", mics=len(self.sessions))
 
     def is_quiet(self, now: datetime | None = None) -> bool:
-        return in_quiet_hours(self.quiet_hours, now)
+        return self.mode in ("night", "focus") or in_quiet_hours(self.quiet_hours, now)
 
     # --- по инициативе ядра: таймеры, напоминания, будильники ---------------------------------
     async def on_alert(self, event: dict) -> None:
