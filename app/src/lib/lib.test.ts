@@ -1079,5 +1079,9 @@ describe("light theme and markdown", () => {
     expect(describeEntry({ kind: "tool", name: "scenario_delete", text: '{"name":"Кино"}' }).title).toBe("Удалён сценарий: Кино");
     expect(describeEntry({ kind: "tool", name: "mode_set", text: '{"mode":"focus"}' }).title).toBe("Режим работы: Работаю");
     expect(describeEntry({ kind: "tool", name: "home_broadcast", text: '{"text":"Всем к столу!"}' }).title).toBe("Объявление дома: «Всем к столу!»");
+    expect(describeEntry({ kind: "tool", name: "pc_browser_tabs", text: '{"action":"close","query":"youtube"}' }).title).toBe("Вкладки браузера: закрыть");
+    expect(describeEntry({ kind: "tool", name: "pc_apps", text: '{"action":"launch","query":"телеграм"}' }).title).toBe("Приложения ПК: запуск");
+    expect(describeEntry({ kind: "tool", name: "pc_services", text: '{"action":"restart","unit":"jarvis-stt"}' }).title).toBe("Служба jarvis-stt: restart");
+    expect(describeEntry({ kind: "tool", name: "pc_terminal_search", text: '{"kind":"ports","query":"8000"}' }).title).toBe("Поиск в терминале (ports)");
   });
 });

@@ -186,6 +186,34 @@ export function describe(j: Pick<JournalEvent, "kind" | "name" | "text">, device
       return { icon: "🎧", title: `Аудиовыход переключён (${str(p.sink_id)})`, detail: "", area: "pc" };
     case "pc_power":
       return { icon: "🔒", title: p.action === "suspend" ? "Компьютер переведён в сон" : "Экран компьютера заблокирован", detail: "", area: "pc" };
+    case "pc_browser_tabs":
+      return {
+        icon: "🌐",
+        title: `Вкладки браузера: ${{ list: "список", open: "открыть", close: "закрыть", activate: "переключить", reload: "обновить" }[String(p.action)] ?? str(p.action)}`,
+        detail: str(p.url ?? p.query ?? p.tab_id ?? ""),
+        area: "pc",
+      };
+    case "pc_apps":
+      return {
+        icon: "🖥️",
+        title: `Приложения ПК: ${{ running: "запущенные", installed: "установленные", launch: "запуск", close: "закрытие" }[String(p.action)] ?? str(p.action)}`,
+        detail: str(p.query ?? ""),
+        area: "pc",
+      };
+    case "pc_services":
+      return {
+        icon: "⚙️",
+        title: `Служба ${str(p.unit || "systemd")}: ${str(p.action)}`,
+        detail: "",
+        area: "pc",
+      };
+    case "pc_terminal_search":
+      return {
+        icon: "⌨️",
+        title: `Поиск в терминале (${str(p.kind)})`,
+        detail: str(p.query ?? ""),
+        area: "pc",
+      };
     case "mode_set":
       return { icon: "🎛️", title: `Режим работы: ${{ normal: "Обычный", focus: "Работаю", guests: "Гости", night: "Ночь" }[String(p.mode)] ?? str(p.mode)}`, detail: "", area: "agent" };
     case "memory_digest":

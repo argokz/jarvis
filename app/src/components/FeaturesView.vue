@@ -7,6 +7,7 @@ import {
   api, checkSpeech, refreshDesktop, refreshPcTelemetry, refreshSpending, refreshStatus, refreshTimings, serviceAction, setAutostart, state, tryPhrase,
 } from "../lib/state";
 import Icon from "./Icon.vue";
+import WorkstationPanel from "./WorkstationPanel.vue";
 
 const confirmSleep = ref(false);
 const pcNote = ref("");
@@ -264,6 +265,8 @@ function toggle(s: Service) {
           </button>
         </div>
       </div>
+
+      <WorkstationPanel v-if="state.pcTelemetry?.enabled" />
 
       <div v-for="f in features" :key="f.id" class="card feat" :class="f.state">
         <div class="title">

@@ -273,6 +273,48 @@ export interface HomeReport {
   power_w: number | null;
   text: string;
 }
+export interface BrowserTab {
+  id: string;
+  window_id?: number;
+  title: string;
+  url: string;
+  active: boolean;
+  audible: boolean;
+  pinned?: boolean;
+}
+export interface BrowserTabsReport {
+  mode: "extension" | "cdp" | "basic";
+  tabs: BrowserTab[];
+}
+export interface RunningApp {
+  key: string;
+  name: string;
+  pid: number;
+  procs: number;
+  mem_mb: number;
+  protected: boolean;
+}
+export interface InstalledApp {
+  id: string;
+  name: string;
+  comment: string;
+  exec_bin: string;
+}
+export interface SystemdUnit {
+  unit: string;
+  scope: "user" | "system";
+  description: string;
+  active: string;
+  sub: string;
+  enabled: boolean;
+  protected: boolean;
+  custom: boolean;
+}
+export interface TerminalSearchResult {
+  kind: string;
+  count: number;
+  output: string;
+}
 export interface PcSink {
   id: string;
   name: string;
@@ -511,6 +553,29 @@ export class Api {
   pcTelemetry = () => this.req<PcTelemetry>("/pc/telemetry");
   pcSetSink = (sink_id: string) => this.post<{ ok: boolean; text: string }>("/pc/audio-output", { sink_id });
   pcPower = (action: "lock" | "suspend") => this.post<{ ok: boolean; text: string }>("/pc/power", { action });
+  pcTabs = () => this.req<BrowserTabsReport>("/pc/tabs");
+  pcTabAct = (body: { action: "open" | "close" | "activate" | "reload"; url?: string; tab_id?: string; query?: string }) =>
+    this.post<Record<string, unknown>>("/pc/tabs", body);
+  pcRunningApps = (q = "") => this.req<RunningApp[]>(`/pc/apps?${new URLSearchParams({ kind: "running", q })}`);
+  pcInstalledApps = (q = "") => this.req<InstalledApp[]>(`/pc/apps?${new URLSearchParams({ kind: "installed", q })}`);
+  pcAppAct = (action: "launch" | "close", query: string) =>
+    this.post<{ ok: boolean; name: string }>("/pc/apps", { action, query });
+  pcServices = (scope: "user" | "system" = "user", q = "") =>
+    this.req<SystemdUnit[]>(`/pc/services?${new URLSearchParams({ scope, q })}`);
+  pcServiceLogs = (unit: string, scope: "user" | "system" = "user", lines = 50) =>
+    this.req<{ unit: string; logs: string }>(
+      `/pc/services/${encodeURIComponent(unit)}/logs?${new URLSearchParams({ scope, lines: String(lines) })}`,
+    );
+  pcServiceAct = (body: {
+    action: "start" | "stop" | "restart" | "enable" | "disable" | "create" | "remove";
+    unit: string;
+    exec_start?: string;
+    workdir?: string;
+    description?: string;
+    autostart?: boolean;
+  }) => this.post<Record<string, unknown>>("/pc/services", body);
+  pcTerminalSearch = (kind: "processes" | "ports" | "text" | "files" | "logs", query = "", path = "") =>
+    this.post<TerminalSearchResult>("/pc/terminal-search", { kind, query, path });
   vaultSearch = (q: string, limit = 8) =>
     this.req<VaultHit[]>(`/vault/search?${new URLSearchParams({ q, limit: String(limit) })}`);
   memoryDigest = () =>
