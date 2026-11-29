@@ -31,7 +31,8 @@ from claude_agent_sdk.types import StreamEvent
 
 from . import (
     agenda, browser, files, home as home_mod, music, pc, pricing, printing,
-    registry, rules as rules_mod, scenarios, schedule, screen, search as vault_search_mod, tv, weather,
+    registry, rules as rules_mod, scenarios, schedule, screen, search as vault_search_mod,
+    tv, weather, workstation as ws_mod,
 )
 from .config import Settings
 from .notion import Notion, NotionError
@@ -207,7 +208,12 @@ def integrations_hint(s: Settings, scheduler: bool = False, scenes: bool = False
 
 # Инструменты, которые есть и у быстрого роутера: их результаты пишутся в журнал, чтобы роутер видел в
 # истории не только «агент что-то вызывал», но и чем это кончилось.
-SHARED_TOOLS = schedule.NAMES | {t["name"] for t in pc.TOOLS} | {"scenario_run", "music_play", "weather", "tv_control"}
+SHARED_TOOLS = (
+    schedule.NAMES
+    | {t["name"] for t in pc.TOOLS}
+    | {t["name"] for t in ws_mod.TOOLS}
+    | {"scenario_run", "music_play", "weather", "tv_control"}
+)
 
 TOOL_LABELS = {
     "Read": "Читаю заметку", "Glob": "Ищу в заметках", "Grep": "Ищу по тексту",
@@ -220,6 +226,9 @@ TOOL_LABELS = {
     "weather": "Проверяю погоду", "music_play": "Включаю музыку", "tv_control": "Управляю телевизором",
     "pc_volume": "Меняю громкость", "pc_media": "Управляю плеером",
     "pc_open_url": "Открываю страницу", "pc_youtube": "Ищу на YouTube", "pc_notify": "Показываю уведомление",
+    "pc_system": "Проверяю систему ПК", "pc_browser_tabs": "Управляю вкладками браузера",
+    "pc_apps": "Управляю приложениями ПК", "pc_services": "Управляю службами systemd",
+    "pc_terminal_search": "Ищу в терминале",
     "schedule_set": "Ставлю напоминание", "schedule_list": "Смотрю расписание",
     "schedule_cancel": "Отменяю запись", "schedule_dismiss": "Выключаю звонок",
     "scenario_list": "Смотрю сценарии", "scenario_run": "Запускаю сценарий", "scenario_save": "Сохраняю сценарий",
@@ -520,6 +529,7 @@ class Brain:
         self.sky: weather.Weather | None = None          # задаёт ядро: погода
         self.tv: tv.TV | None = None                     # задаёт ядро: телевизор Android TV
         self.panel = None                                # задаёт ядро: HomePanel (колонки, отчёт, сцены, undo)
+        self.workstation = None                          # задаёт ядро: Workstation (вкладки, приложения, службы, терминал)
         self.announce = None                             # async fn(text, urgent=True) -> bool
         self.vault = settings.vault
         self.notion = Notion(settings.notion_token, settings.notion_parent) if settings.notion_token else None
@@ -694,6 +704,18 @@ class Brain:
                     return _reply(str(e), is_error=True)
 
             tools.append(pc_system)
+        if self.workstation is not None:
+            ws_mgr = self.workstation
+
+            def wrap_ws(spec: dict):
+                async def run(args):
+                    try:
+                        return _reply(await ws_mgr.call(spec["name"], args, channel=channel))
+                    except ws_mod.WorkstationError as e:
+                        return _reply(str(e), is_error=True)
+                return tool(spec["name"], spec["description"], spec["input_schema"])(run)
+
+            tools += [wrap_ws(spec) for spec in ws_mod.TOOLS]
         if self.scheduler:
             tools += schedule_tools(self.scheduler, channel)
         if self.scenes:

@@ -1,0 +1,14 @@
+{
+  "manifest_version": 3,
+  "name": "Jarvis — Управление вкладками",
+  "version": "1.0.0",
+  "description": "Локальный мост вкладок браузера для голосового и текстового управления из Jarvis.",
+  "permissions": ["tabs", "storage", "alarms"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "Jarvis Tabs",
+    "default_popup": "popup.html"
+  }
+}

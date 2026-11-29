@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <style>
+      body {
+        margin: 0;
+        padding: 14px;
+        width: 290px;
+        font: 13px/1.45 system-ui, -apple-system, sans-serif;
+        background: #0f1115;
+        color: #eceff4;
+      }
+      h4 { margin: 0 0 8px; font-size: 14.5px; }
+      label { display: block; margin-top: 8px; color: #9aa3b2; font-size: 12px; }
+      input {
+        box-sizing: border-box;
+        width: 100%;
+        margin-top: 4px;
+        padding: 7px 9px;
+        border-radius: 8px;
+        border: 1px solid #282e3a;
+        background: #171b22;
+        color: #eceff4;
+        font: inherit;
+      }
+      button {
+        margin-top: 12px;
+        width: 100%;
+        padding: 8px 12px;
+        border-radius: 9px;
+        border: 0;
+        background: #5b8cff;
+        color: #fff;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      .status { margin-bottom: 6px; font-size: 12.5px; }
+      .ok { color: #3ddc97; }
+      .err { color: #ff6b6b; }
+    </style>
+  </head>
+  <body>
+    <h4>Jarvis — мост вкладок</h4>
+    <div id="status" class="status">Проверяю…</div>
+    <label>
+      Адрес ядра (или JSON из кнопки в Jarvis)
+      <input id="server" placeholder="http://127.0.0.1:8000" />
+    </label>
+    <label>
+      Токен JARVIS_API_TOKEN
+      <input id="token" type="password" placeholder="Вставьте токен или JSON" />
+    </label>
+    <button id="save">Сохранить и подключить</button>
+    <script src="popup.js"></script>
+  </body>
+</html>

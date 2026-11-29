@@ -18,7 +18,10 @@ from fastapi.responses import PlainTextResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import memory as memory_mod, music, overrides, pc, pricing, registry, rules as rules_mod, search as vault_search, tv, weather
+from . import (
+    memory as memory_mod, music, overrides, pc, pricing, registry,
+    rules as rules_mod, search as vault_search, tv, weather, workstation,
+)
 from .access import ROLES, Access, AccessError
 from .agent import Brain
 from .coderun import CodeError, CodeRunner
@@ -91,15 +94,24 @@ tunes = music.Music(
     default=settings.music_source or ("yandex" if settings.yandex_music_token else "youtube"),
     level_file=settings.db.parent / "music_volume.json")
 computer = pc.PC(player=tunes.player) if settings.pc_control else None
+ws_mgr = (
+    workstation.Workstation(
+        search_roots=(*settings.open_roots, *settings.code_roots, settings.vault),
+        confirm=confirms,
+    )
+    if settings.pc_control else None
+)
 television = tv.TV(settings.hass_url, settings.hass_token, settings.tv_entity) if settings.hass_url and settings.hass_token else None
 sky = weather.Weather(settings.weather_place)  # пустой город — погоды нет
 scenarios = Scenarios(settings.vault, store, home=home, computer=computer, scheduler=scheduler, brain=brain,
                       notifier=notifier, confirm=confirms, tunes=tunes, sky=sky, tv=television,
                       calendars=brain.calendars, mode_fn=lambda: settings.mode)
 scenarios.journal = brain.journal_note
-brain.scenes, brain.computer, brain.tunes, brain.sky, brain.tv = scenarios, computer, tunes, sky, television
+brain.scenes, brain.computer, brain.tunes, brain.sky, brain.tv, brain.workstation = (
+    scenarios, computer, tunes, sky, television, ws_mgr,
+)
 router = VoiceRouter(settings, brain, store, notifier, home=home, computer=computer, scheduler=scheduler,
-                     scenes=scenarios, tunes=tunes, sky=sky, tv=television)
+                     scenes=scenarios, tunes=tunes, sky=sky, tv=television, workstation=ws_mgr)
 voice = VoiceService(router, speech, scheduler, WakeWords(settings.wake_list), scenarios,
                      player=tunes.player if tunes.sources else None, computer=computer,
                      duck=settings.media_duck, quiet_hours=settings.quiet_hours, mode=settings.mode)
@@ -497,6 +509,135 @@ class PcSinkIn(BaseModel):
 
 class PcPowerIn(BaseModel):
     action: str  # "lock" | "suspend"
+
+
+class PcTabIn(BaseModel):
+    action: str  # "open" | "close" | "activate" | "reload"
+    url: str = ""
+    tab_id: str = ""
+    query: str = ""
+
+
+class PcAppIn(BaseModel):
+    action: str  # "launch" | "close"
+    query: str
+
+
+class PcServiceIn(BaseModel):
+    action: str  # "start" | "stop" | "restart" | "enable" | "disable" | "create" | "remove"
+    unit: str
+    exec_start: str = ""
+    workdir: str = ""
+    description: str = ""
+    autostart: bool = True
+
+
+class PcTerminalSearchIn(BaseModel):
+    kind: str  # "processes" | "ports" | "text" | "files" | "logs"
+    query: str = ""
+    path: str = ""
+
+
+def _ws_mgr() -> workstation.Workstation:
+    if ws_mgr is None:
+        raise HTTPException(409, "управление компьютером выключено (включите JARVIS_PC_CONTROL в настройках)")
+    return ws_mgr
+
+
+@app.get("/pc/tabs")
+async def pc_tabs_get(user: str = Depends(auth)):
+    return await _ws_mgr().list_tabs()
+
+
+@app.post("/pc/tabs")
+async def pc_tabs_post(body: PcTabIn, user: str = Depends(auth)):
+    mgr = _ws_mgr()
+    act = body.action.strip().lower()
+    try:
+        if act == "open":
+            res = await mgr.open_tab(body.url)
+        elif act == "close":
+            res = await mgr.close_tabs(body.tab_id, body.query)
+        elif act in ("activate", "reload"):
+            res = await mgr.activate_tab(body.tab_id, body.query, reload=(act == "reload"))
+        else:
+            raise HTTPException(400, f"неизвестное действие: {act}")
+    except (workstation.WorkstationError, pc.PCError) as e:
+        raise HTTPException(400, str(e)) from e
+    store.log(user, "app", "tool", "pc_browser_tabs", body.model_dump(exclude_defaults=True))
+    return res
+
+
+@app.get("/pc/apps")
+async def pc_apps_get(kind: str = "running", q: str = "", user: str = Depends(auth)):
+    mgr = _ws_mgr()
+    if kind == "installed":
+        return await asyncio.to_thread(mgr.installed_apps, q)
+    apps = await asyncio.to_thread(mgr.running_apps)
+    if q.strip():
+        low = q.strip().lower()
+        apps = [a for a in apps if low in a["name"].lower() or low in a["key"].lower()]
+    return apps
+
+
+@app.post("/pc/apps")
+async def pc_apps_post(body: PcAppIn, user: str = Depends(auth)):
+    mgr = _ws_mgr()
+    act = body.action.strip().lower()
+    try:
+        if act == "launch":
+            res = await asyncio.to_thread(mgr.launch_app, body.query)
+        elif act == "close":
+            res = await asyncio.to_thread(mgr.close_app, body.query)
+        else:
+            raise HTTPException(400, f"неизвестное действие: {act}")
+    except workstation.WorkstationError as e:
+        raise HTTPException(400, str(e)) from e
+    store.log(user, "app", "tool", "pc_apps", {"action": act, "query": body.query})
+    return res
+
+
+@app.get("/pc/services")
+async def pc_services_get(scope: str = "user", q: str = "", user: str = Depends(auth)):
+    return await _ws_mgr().list_services(scope=scope, query=q)
+
+
+@app.get("/pc/services/{unit}/logs")
+async def pc_service_logs_get(unit: str, scope: str = "user", lines: int = 50, user: str = Depends(auth)):
+    try:
+        text = await _ws_mgr().service_logs(unit, scope=scope, lines=lines)
+    except workstation.WorkstationError as e:
+        raise HTTPException(400, str(e)) from e
+    return {"unit": unit, "logs": text}
+
+
+@app.post("/pc/services")
+async def pc_services_post(body: PcServiceIn, user: str = Depends(auth)):
+    mgr = _ws_mgr()
+    act = body.action.strip().lower()
+    try:
+        if act in ("start", "stop", "restart", "enable", "disable"):
+            res = await mgr.control_service(body.unit, act)
+        elif act == "create":
+            res = await mgr.create_service(body.unit, body.exec_start, body.workdir, body.description, body.autostart)
+        elif act == "remove":
+            res = await mgr.remove_service(body.unit)
+        else:
+            raise HTTPException(400, f"неизвестное действие со службой: {act}")
+    except workstation.WorkstationError as e:
+        raise HTTPException(400, str(e)) from e
+    store.log(user, "app", "tool", "pc_services", {"action": act, "unit": body.unit})
+    return res
+
+
+@app.post("/pc/terminal-search")
+async def pc_terminal_search_post(body: PcTerminalSearchIn, user: str = Depends(auth)):
+    try:
+        res = await _ws_mgr().terminal_search(body.kind, body.query, body.path)
+    except workstation.WorkstationError as e:
+        raise HTTPException(400, str(e)) from e
+    store.log(user, "app", "tool", "pc_terminal_search", {"kind": body.kind, "query": body.query[:120]})
+    return res
 
 
 @app.get("/pc/telemetry")
@@ -1246,3 +1387,29 @@ async def events_ws(ws: WebSocket):
 async def voice_ws(ws: WebSocket):
     if await ws_auth(ws):  # голос — только владельцу
         await VoiceSession(ws, voice).run()
+
+
+@app.websocket("/browser/ws")
+async def browser_ws(ws: WebSocket):
+    """WebSocket-мост для браузерного расширения `extensions/jarvis-tabs` (только владелец)."""
+    if not await ws_auth(ws):
+        return
+    if ws_mgr is None:
+        await ws.close(code=4403)
+        return
+    ws_mgr.bridge.attach(ws)
+    try:
+        await ws.send_text(json.dumps({"type": "hello"}))
+        while True:
+            raw = await ws.receive_text()
+            with contextlib.suppress(ValueError):
+                msg = json.loads(raw)
+                if isinstance(msg, dict):
+                    if msg.get("type") == "ping":
+                        await ws.send_text(json.dumps({"type": "pong"}))
+                    else:
+                        ws_mgr.bridge.on_message(msg)
+    except (WebSocketDisconnect, OSError, RuntimeError):
+        pass
+    finally:
+        ws_mgr.bridge.detach(ws)

@@ -12,7 +12,7 @@ from datetime import datetime
 
 import anthropic
 
-from . import browser, music, pc, pricing, printing, registry, scenarios, schedule, tv, weather
+from . import browser, music, pc, pricing, printing, registry, scenarios, schedule, tv, weather, workstation
 from .agent import Brain
 from .config import Settings
 from .home import READ_ONLY, Home
@@ -76,6 +76,14 @@ WEATHER_HINT = """
 TV_HINT = """
 Телевизором управляй сам инструментом tv_control, без delegate и без Google Cast: включить и выключить (power_on, power_off), громкость и кнопки пульта (key: vol_up, vol_down, mute, play_pause, home, back, up, down, left, right, ok), открыть приложение (app: YouTube, Кинопоиск, VK Видео, Rutube, Иви, Okko, Wink, ТВ) или найти и включить видео YouTube на экране телевизора (youtube с query). Перед tv_control ничего не говори (кроме status): результат прозвучит сам.
 """
+WORKSTATION_HINT = """
+Приложениями, вкладками браузера, службами и поиском в терминале на компьютере управляй сам: \
+pc_browser_tabs — открыть, закрыть, переключить или посмотреть вкладки браузера; \
+pc_apps — посмотреть запущенные или установленные программы, запустить (launch) или закрыть (close) приложение; \
+pc_services — проверить запущены ли службы (user или system), посмотреть их логи, запустить, перезапустить, \
+остановить или добавить новую службу; \
+pc_terminal_search — поиск процессов, занятых портов, текста в коде, файлов и логов в терминале.
+"""
 PC_OTHER = "; инструменты Hass для громкости и воспроизведения — только когда названа колонка или телевизор"
 
 SCENARIO_HINT = """
@@ -108,7 +116,7 @@ DELEGATE = {
     },
 }
 
-READY = schedule.SPOKEN | {"scenario_run", "music_play", "tv_control"}  # результат — фраза, которую остаётся произнести
+READY = schedule.SPOKEN | {"scenario_run", "music_play", "tv_control", "pc_browser_tabs", "pc_apps", "pc_services"}  # результат — фраза, которую остаётся произнести
 MAX_ROUNDS = 3  # запросов к модели на одну реплику: своё действие → при необходимости ответ по результату
 VOICE_SUFFIX = "\n\n(Голосовой запрос: ответь одной–тремя короткими фразами без разметки — ответ будет озвучен.)"
 HISTORY_TURNS = 12
@@ -129,10 +137,12 @@ class VoiceRouter:
                  client: anthropic.AsyncAnthropic | None = None, home: Home | None = None,
                  computer: pc.PC | None = None, scheduler: schedule.Scheduler | None = None,
                  scenes: scenarios.Scenarios | None = None, tunes: music.Music | None = None,
-                 sky: weather.Weather | None = None, tv: tv.TV | None = None):
+                 sky: weather.Weather | None = None, tv: tv.TV | None = None,
+                 workstation: workstation.Workstation | None = None):
         self.s, self.brain, self.store, self.notifier = settings, brain, store, notifier
         self.home = home            # None — дом только через агента (delegate)
         self.computer = computer    # None — громкость и плееры на ПК выключены
+        self.ws = workstation       # None — расширенное управление приложениями/вкладками/службами выключено
         self.scheduler = scheduler  # None — таймеров, напоминаний и будильников нет
         self.scenes = scenes        # None — сценариев нет
         self.tunes = tunes if tunes is not None and tunes.available else None  # None — музыки нет
@@ -183,6 +193,7 @@ class VoiceRouter:
             + (MUSIC_HINT if self.tunes else "")
             + (WEATHER_HINT if self.sky else "")
             + (TV_HINT if self.tv else "")
+            + (WORKSTATION_HINT if self.ws else "")
             + (SCENARIO_HINT.format(list=scenes) if scenes else "")
             + (PC_HINT.format(other="" if home_overview is None else PC_OTHER) if self.computer else "")
             + ("" if home_overview is None else HOME.format(overview=home_overview.strip())),
@@ -260,7 +271,7 @@ class VoiceRouter:
         scenes = self.scenes.summary() if self.scenes else ""  # сценариев нет — нет и инструмента
         own_tools = [*(schedule.TOOLS if self.scheduler else []), *([scenarios.RUN_TOOL] if scenes else []),
                      *([self.tunes.tool()] if self.tunes else []), *([weather.TOOL] if self.sky else []),
-                     *([tv.TOOL] if self.tv else []), *pc_tools, *home_tools]
+                     *([tv.TOOL] if self.tv else []), *pc_tools, *(workstation.TOOLS if self.ws else []), *home_tools]
         # Инструменты и подсказка меняются редко — отдельная точка кэша: её читает любой следующий ход,
         # даже когда история уже другая. Вторая точка (cache_control запроса) идёт по концу истории.
         mark = {"type": "ephemeral", **({"ttl": "1h"} if self.s.router_cache_ttl == "1h" else {})}
@@ -409,6 +420,8 @@ class VoiceRouter:
             return args.get("action") == "status"
         if block.name == "weather":
             return True
+        if block.name in workstation.READ_ACTIONS:
+            return workstation.is_read_only(block.name, block.input if isinstance(block.input, dict) else {})
         return pc.needs_answer(block.name, block.input if isinstance(block.input, dict) else {})
 
     async def _call(self, user_id: str, channel: str, block, home_names: set[str]) -> dict:
@@ -449,6 +462,13 @@ class VoiceRouter:
             try:
                 text, is_error = await self.tv.call(args), False
             except tv.TVError as e:
+                text, is_error = str(e), True
+        elif block.name in workstation.READ_ACTIONS:
+            if not workstation.is_read_only(block.name, args):
+                self.brain.journal_note(f"ПК, {block.name}: {args.get('action') or args.get('kind', '')} {args.get('query') or args.get('unit') or args.get('url', '')} ({channel})")
+            try:
+                text, is_error = await self.ws.call(block.name, args, channel=channel), False
+            except workstation.WorkstationError as e:
                 text, is_error = str(e), True
         else:
             if block.name in ("pc_open_url", "pc_youtube"):
