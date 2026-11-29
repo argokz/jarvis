@@ -6,31 +6,36 @@ import contextlib
 import hmac
 import json
 import logging
+import os
 import re
+import shutil
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import Depends, FastAPI, Header, HTTPException, WebSocket
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import RedirectResponse
+from fastapi.responses import PlainTextResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import music, pc, registry, wake
+from . import music, overrides, pc, registry, search as vault_search, tv, weather
+from .access import ROLES, Access, AccessError
 from .agent import Brain
+from .coderun import CodeError, CodeRunner
 from .backup import Backup
+from .clientlog import ClientLog
 from .config import Settings
 from .confirm import Confirmations
 from .events import EventBus
-from .home import Home
-from .homepanel import Panel, PanelError, simple_view
+from .home import Home, needs_confirm as home_needs_confirm
+from .homepanel import Panel, PanelError, resident_view, service_call, simple_view
 from .notify import Notifier
 from .router import VoiceRouter
-from .scenarios import ScenarioError, Scenarios
+from .scenarios import ScenarioError, Scenarios, owner_only
 from .schedule import ScheduleError, Scheduler
-from .speech import make_speech
+from .speech import SpeechError, make_speech, pcm_to_wav
 from .status import Status, Watch
-from .store import Store, _text
+from .store import COST, Store, _text
 from .voice import VoiceService, VoiceSession
 from .wake import WakeWords
 
@@ -55,6 +60,7 @@ WEB_DIST = Path(__file__).resolve().parent.parent / "app" / "dist"
 
 settings = Settings()
 store = Store(settings.db)
+access = Access(store.db)
 bus = EventBus()
 notifier = Notifier(settings.ntfy_url, settings.ntfy_topic, settings.ntfy_token)
 confirms = Confirmations(bus, notifier, store)
@@ -63,6 +69,20 @@ brain = Brain(settings, store, confirms, scheduler=scheduler)
 scheduler.journal = brain.journal_note
 speech = make_speech(settings)
 home = Home(settings.hass_url, settings.hass_token, settings.hass_mcp_path)
+home.confirm_rules = lambda: settings.confirm_entities
+
+
+async def _confirm_home_tool(tool_name: str, args: dict) -> bool:
+    what = ", ".join(str(args[k]) for k in ("name", "entity_id", "area") if args.get(k)) or tool_name
+    return await confirms.ask(
+        f"Подтвердить действие в доме: {what}?",
+        json.dumps({"tool": tool_name, **args}, ensure_ascii=False),
+        timeout=120.0,
+        channel="home",
+    )
+
+
+home.confirm = _confirm_home_tool
 # Музыка: на этом ПК — YouTube и Яндекс Музыка (если разрешено управление ПК), на Станции — через HA
 tunes = music.Music(
     sources=[music.YouTube(), music.Yandex(settings.yandex_music_token)] if settings.pc_control else [],
@@ -70,31 +90,46 @@ tunes = music.Music(
     default=settings.music_source or ("yandex" if settings.yandex_music_token else "youtube"),
     level_file=settings.db.parent / "music_volume.json")
 computer = pc.PC(player=tunes.player) if settings.pc_control else None
+television = tv.TV(settings.hass_url, settings.hass_token, settings.tv_entity) if settings.hass_url and settings.hass_token else None
+sky = weather.Weather(settings.weather_place)  # пустой город — погоды нет
 scenarios = Scenarios(settings.vault, store, home=home, computer=computer, scheduler=scheduler, brain=brain,
-                      notifier=notifier, confirm=confirms, tunes=tunes)
+                      notifier=notifier, confirm=confirms, tunes=tunes, sky=sky, tv=television)
 scenarios.journal = brain.journal_note
-brain.scenes, brain.computer, brain.tunes = scenarios, computer, tunes
+brain.scenes, brain.computer, brain.tunes, brain.sky, brain.tv = scenarios, computer, tunes, sky, television
 router = VoiceRouter(settings, brain, store, notifier, home=home, computer=computer, scheduler=scheduler,
-                     scenes=scenarios, tunes=tunes)
-voice = VoiceService(router, speech, scheduler, WakeWords(wake.parse(settings.wake_words)), scenarios,
-                     player=tunes.player if tunes.sources else None, computer=computer, duck=settings.media_duck)
+                     scenes=scenarios, tunes=tunes, sky=sky, tv=television)
+voice = VoiceService(router, speech, scheduler, WakeWords(settings.wake_list), scenarios,
+                     player=tunes.player if tunes.sources else None, computer=computer,
+                     duck=settings.media_duck, quiet_hours=settings.quiet_hours)
+router.announce = voice.announce  # результат долгой задачи — вслух, когда готов
 scenarios.announce = voice.announce
 scheduler.sinks.append(voice.on_alert)
 scheduler.has_voice = lambda: bool(voice.sessions)
 scheduler.hooks.append(scenarios.tick)
 panel = Panel(settings.hass_url, settings.hass_token)
-panel.changed = lambda: setattr(home, "_cache", None)  # открыли устройство ассистенту — голос видит его сразу
+panel.changed = home.invalidate  # открыли ассистенту, переименовали, дали имя для голоса — голос видит это сразу
 backup = Backup(settings.vault, settings.db, settings.backup_dir, settings.backup_keep, settings.backup_hours)
 status = Status(settings, store, speech, home, tunes, scenarios, scheduler, voice, notifier, web=brain.web,
                 backup=backup)
 watch = Watch(status, notifier, bus, interval=settings.watch_min * 60)
+# Claude Code в проектах: запуски только от владельца из приложения; коммит и push — после его «да»
+runner = CodeRunner(settings, store, bus, confirms, settings.vault, brain.journal_note)
+voice.watch = bus.publish  # окно персонажа видит, что сейчас в разговоре (только владелец — см. events_ws)
+brain.stream = bus.publish  # живой поток ответа и вызовов инструментов агента в чат владельца
+client_log = ClientLog(settings.db.parent / "logs" / "client.jsonl")
 
 
 def journal_event(entry: dict) -> dict:
     chat = entry["kind"] in ("user", "assistant")
-    text = _text(entry["payload"]) if chat else (entry["payload"] or "")[:300]
-    return {"type": "journal", "id": entry["id"], "ts": entry["ts"], "channel": entry["channel"],
-            "kind": entry["kind"], "name": entry["name"], "text": text}
+    raw = entry["payload"] or ""
+    text = _text(raw) if chat else raw[:300]
+    out = {"type": "journal", "id": entry["id"], "ts": entry["ts"], "channel": entry["channel"],
+           "kind": entry["kind"], "name": entry["name"], "text": text}
+    if entry["kind"] == "assistant" and (found := COST.search(raw)):
+        cost = float(found[1])
+        if cost > 0:
+            out["cost_usd"] = cost
+    return out
 
 
 store.listeners.append(lambda e: bus.publish(journal_event(e)))
@@ -121,7 +156,10 @@ async def lifespan(app: FastAPI):
         side.append(asyncio.create_task(panel.live(bus.publish)))
     log.info("сторож: %s; резервная копия: %s", f"раз в {settings.watch_min:g} мин" if side and settings.watch_min > 0
              else "выключен", backup.target or "выключена")
+    await runner.recover()  # оборванные запуски — interrupted, карточки на проверке — заново
+    log.info("Claude Code в проектах: %s", "доступен" if runner.available()[0] else runner.available()[1])
     yield
+    await runner.close()
     tunes.player.stop()  # иначе ffplay доиграет очередь уже без ядра
     clock.cancel()
     for job in side:
@@ -132,59 +170,119 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="Jarvis core", lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=list(settings.cors_origins), allow_methods=["*"],
-                   allow_headers=["Authorization", "Content-Type"])
+                   allow_headers=["Authorization", "Content-Type", "X-Jarvis-Token"])
 if WEB_DIST.is_dir():  # веб-клиент: тот же, что в Tauri; удобно открыть с телефона по HTTPS Tailscale
     app.mount("/app", StaticFiles(directory=WEB_DIST, html=True), name="app")
 
 
+OWNER = {"role": "owner", "name": "владелец", "id": 0, "key": "owner"}
+
+
+def _same(authorization: str, token: str) -> bool:
+    return bool(token) and hmac.compare_digest(authorization.encode(), f"Bearer {token}".encode())
+
+
+def who_of(authorization: str) -> dict | None:
+    """Кто пришёл: владелец (токен из .env), простой профиль из .env или тот, кому владелец выдал доступ.
+
+    Возвращает {"role", "name", "id", "key"}; key — под ним действие пишется в журнал. None — никто.
+    """
+    if _same(authorization, settings.api_token):
+        return OWNER
+    if _same(authorization, settings.simple_token):
+        return {"role": "simple", "name": "простой профиль", "id": -1, "key": "simple"}
+    token = authorization[7:].strip() if authorization.startswith("Bearer ") else ""
+    found = access.authenticate(token) if token else None
+    return {**found, "key": f"{found['role']}:{found['id']}"} if found else None
+
+
 def role_of(authorization: str) -> str | None:
-    """Чей это токен: owner — владелец, simple — «простой» профиль; None — ничей."""
-    for role, token in (("owner", settings.api_token), ("simple", settings.simple_token)):
-        if token and hmac.compare_digest(authorization.encode(), f"Bearer {token}".encode()):
-            return role
-    return None
+    who = who_of(authorization)
+    return who["role"] if who else None
 
 
 def token_ok(authorization: str) -> bool:
     return role_of(authorization) == "owner"
 
 
-def auth(authorization: str = Header(default="")) -> str:
-    """Только владелец. «Простому» профилю — 403: токен верный, но этого ему нельзя."""
-    if not settings.api_token:
-        raise HTTPException(503, "JARVIS_API_TOKEN не задан — HTTP API выключен")
-    role = role_of(authorization)
-    if role is None:
-        raise HTTPException(401, "неверный токен")
-    if role != "owner":
-        raise HTTPException(403, "этому профилю это недоступно")
+def member(*roles: str):
+    """Зависимость: владелец всегда, остальные — если их роль в roles. 401 — ничей токен, 403 — чужая роль.
+
+    Асинхронная намеренно: синхронную FastAPI выполняет в пуле потоков, и параллельные запросы читали бы
+    одно соединение SQLite из разных потоков — один из них получал 401 с верным токеном.
+    """
+    async def check(authorization: str = Header(default="")) -> dict:
+        if not settings.api_token:
+            raise HTTPException(503, "JARVIS_API_TOKEN не задан — HTTP API выключен")
+        who = who_of(authorization)
+        if who is None:
+            raise HTTPException(401, "неверный токен")
+        if who["role"] != "owner" and who["role"] not in roles:
+            raise HTTPException(403, "этому профилю это недоступно")
+        return who
+    return check
+
+
+_owner_only = member()
+
+
+async def auth(authorization: str = Header(default="")) -> str:
+    """Только владелец."""
+    await _owner_only(authorization)
     return "owner"
 
 
-def auth_any(authorization: str = Header(default="")) -> str:
-    """Владелец или «простой» профиль; возвращает роль."""
+auth_any = member("resident", "simple")   # любой, кому дан доступ
+household = member("resident")           # владелец и жильцы
+
+# открытые ленты событий тех, кому выдан доступ: при отзыве их закрываем сразу
+live: dict[int, set[WebSocket]] = {}
+
+
+WS_AUTH_TIMEOUT = 5.0
+
+
+async def ws_auth(ws: WebSocket, roles: tuple[str, ...] = ("owner",)) -> dict | None:
+    """Авторизация WebSocket: по заголовку Authorization / ?token= при открытии, либо первым сообщением {type:'auth', token}."""
     if not settings.api_token:
-        raise HTTPException(503, "JARVIS_API_TOKEN не задан — HTTP API выключен")
-    role = role_of(authorization)
-    if role is None:
-        raise HTTPException(401, "неверный токен")
-    return role
-
-
-async def ws_auth(ws: WebSocket, roles: tuple[str, ...] = ("owner",)) -> str | None:
-    # токен — в заголовке Authorization или (браузеры не умеют заголовки у WebSocket) в ?token=
-    header = ws.headers.get("authorization") or f"Bearer {ws.query_params.get('token', '')}"
-    role = role_of(header)
-    if role not in roles:
         await ws.close(code=4401)
         return None
+    if "authorization" in ws.headers or "token" in ws.query_params:
+        header = ws.headers.get("authorization") or f"Bearer {ws.query_params.get('token', '')}"
+        who = who_of(header)
+        if who is None or who["role"] not in roles:
+            await ws.close(code=4401)
+            return None
+        await ws.accept()
+        return who
     await ws.accept()
-    return role
+    try:
+        raw = await asyncio.wait_for(ws.receive_text(), timeout=WS_AUTH_TIMEOUT)
+        msg = json.loads(raw)
+    except (TimeoutError, WebSocketDisconnect, ValueError, KeyError, RuntimeError):
+        with contextlib.suppress(Exception):
+            await ws.close(code=4401)
+        return None
+    if not isinstance(msg, dict) or msg.get("type") != "auth" or not isinstance(msg.get("token"), str):
+        await ws.close(code=4401)
+        return None
+    who = who_of(f"Bearer {msg['token'].strip()}")
+    if who is None or who["role"] not in roles:
+        await ws.close(code=4401)
+        return None
+    return who
+
+
+class AttachmentIn(BaseModel):
+    name: str
+    mime: str = ""
+    data: str
 
 
 class ChatIn(BaseModel):
-    text: str
+    text: str = ""
     channel: str = "api"
+    attachments: list[AttachmentIn] = []
 
 
 class ConfirmIn(BaseModel):
@@ -212,8 +310,30 @@ class FlowIn(BaseModel):
     data: dict = {}
 
 
+class SettingsIn(BaseModel):
+    changes: dict[str, str | None]
+
+
+class InviteIn(BaseModel):
+    name: str
+    role: str
+
+
+class RedeemIn(BaseModel):
+    code: str
+
+
 class SayIn(BaseModel):
     text: str
+
+
+class RemoteKeyIn(BaseModel):
+    command: str
+    repeats: int = 1
+
+
+class RemoteAppIn(BaseModel):
+    app: str
 
 
 class DeviceIn(BaseModel):
@@ -231,6 +351,7 @@ class PhrasesIn(BaseModel):
 class ScenarioIn(BaseModel):
     name: str
     phrases: list[str] = []
+    schedule: str = ""
     steps: list = []
     without_name: bool = False
 
@@ -251,19 +372,50 @@ async def status_get(user: str = Depends(auth)):
     return await status.collect()
 
 
+class SpeechPreviewIn(BaseModel):
+    text: str = ""
+    voice: str = ""
+
+
 @app.post("/status/speech")
 async def status_speech(user: str = Depends(auth)):
     """Проверка речи без микрофона: фраза синтезируется и распознаётся обратно."""
     return await status.speech_check()
 
 
+@app.post("/speech/preview")
+async def speech_preview(body: SpeechPreviewIn, user: str = Depends(auth)):
+    """Прослушать выбранный голос TTS: возвращает WAV PCM16 моно."""
+    if not speech.enabled:
+        raise HTTPException(503, "синтез речи не настроен")
+    phrase = (body.text.strip() or f"Привет! Я {settings.assistant_name}, ваш домашний ассистент.")[:300]
+    try:
+        pcm = await speech.synthesize(phrase, voice=body.voice.strip())
+    except SpeechError as e:
+        raise HTTPException(502, str(e)) from e
+    return Response(content=pcm_to_wav(pcm, speech.tts_rate), media_type="audio/wav")
+
+
 @app.post("/chat")
 async def chat(body: ChatIn, user: str = Depends(auth)):
-    scene = await scenarios.handle(user, body.text, body.channel)  # фраза сценария — без модели
-    if scene is not None:
-        return {"text": scene, "session_id": None, "cost_usd": None, "is_error": False}
-    r = await brain.ask(user, body.text, channel=body.channel)
+    if not body.text.strip() and not body.attachments:
+        raise HTTPException(400, "пустое сообщение")
+    if not body.attachments:
+        scene = await scenarios.handle(user, body.text, body.channel)  # фраза сценария — без модели
+        if scene is not None:
+            return {"text": scene, "session_id": None, "cost_usd": None, "is_error": False}
+    try:
+        files = [a.model_dump() for a in body.attachments] if body.attachments else None
+        r = await brain.ask(user, body.text, channel=body.channel, attachments=files)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
     return {"text": r.text, "session_id": r.session_id, "cost_usd": r.cost_usd, "is_error": r.is_error}
+
+
+@app.post("/chat/cancel")
+async def chat_cancel(user: str = Depends(auth)):
+    """Остановить идущий ход агента."""
+    return {"ok": True, "cancelled": brain.cancel(user)}
 
 
 @app.post("/session/new")
@@ -279,7 +431,7 @@ async def messages(limit: int = 100, user: str = Depends(auth)):
 
 @app.get("/projects")
 async def projects(user: str = Depends(auth)):
-    return registry.load_projects(settings.vault)
+    return runner.annotate(registry.load_projects(settings.vault))
 
 
 @app.get("/journal")
@@ -291,6 +443,29 @@ async def journal(limit: int = 50, user: str = Depends(auth)):
 async def voice_timings(limit: int = 50, user: str = Depends(auth)):
     """Сколько занимает голосовой ответ: медианы по стадиям за последние limit ответов и сами замеры."""
     return store.timings(min(max(limit, 1), 500))
+
+
+@app.get("/stats/spending")
+async def stats_spending(days: int = 14, user: str = Depends(auth)):
+    """Расходы по дням, моделям/контурам, каналам и доле попаданий в кэш."""
+    return store.spending(min(max(days, 1), 90))
+
+
+@app.get("/tasks/active")
+async def tasks_active(user: str = Depends(auth)):
+    """Что выполняется прямо сейчас: ход агента, активные сценарии и запуски Claude Code."""
+    return {
+        "agent_busy": brain.busy(user),
+        "scenarios": sorted(scenarios._running),
+        "code_runs": runner.active(),
+    }
+
+
+@app.get("/vault/search")
+async def vault_search_get(q: str = "", limit: int = 8, folder: str = "", user: str = Depends(auth)):
+    """Ранжированный BM25-поиск по заметкам Obsidian-vault."""
+    hits = await asyncio.to_thread(vault_search.search_vault, settings.vault, q, min(max(limit, 1), 30), folder)
+    return [{"path": h.path, "title": h.title, "score": h.score, "snippet": h.snippet} for h in hits]
 
 
 @app.get("/confirmations")
@@ -306,20 +481,20 @@ async def confirmation_resolve(confirm_id: str, body: ConfirmIn, user: str = Dep
 
 
 @app.get("/schedule")
-async def schedule_list(user: str = Depends(auth)):
+async def schedule_list(who: dict = Depends(household)):
     """Активные таймеры, напоминания и будильники; звенящие — первыми."""
     return [scheduler.public(i) for i in scheduler.active()]
 
 
 @app.post("/schedule/{item_id}/stop")
-async def schedule_stop(item_id: int, user: str = Depends(auth)):
+async def schedule_stop(item_id: int, who: dict = Depends(household)):
     if not await scheduler.stop(item_id, by="app"):
         raise HTTPException(404, "запись не звенит")
     return {"ok": True}
 
 
 @app.post("/schedule/{item_id}/snooze")
-async def schedule_snooze(item_id: int, body: SnoozeIn, user: str = Depends(auth)):
+async def schedule_snooze(item_id: int, body: SnoozeIn, who: dict = Depends(household)):
     if not 1 <= body.minutes <= 720 or not await scheduler.snooze(item_id, body.minutes, by="app"):
         raise HTTPException(404, "запись нельзя отложить")
     return {"ok": True}
@@ -335,7 +510,7 @@ async def schedule_cancel(item_id: int, user: str = Depends(auth)):
 
 
 @app.get("/scenarios")
-async def scenario_list(user: str = Depends(auth)):
+async def scenario_list(who: dict = Depends(household)):
     return [scenarios.public(s) for s in scenarios.load()]
 
 
@@ -367,10 +542,14 @@ async def scenario_phrases(name: str, body: PhrasesIn, user: str = Depends(auth)
 
 
 @app.post("/scenarios/{name}/run")
-async def scenario_run(name: str, user: str = Depends(auth)):
+async def scenario_run(name: str, who: dict = Depends(household)):
     """Запуск кнопкой. Возвращает то, что сценарий сказал; сбой шага — в тексте, а не в коде ответа."""
     scene = _scenario(name)
-    text = "".join([p async for p in scenarios.respond(user, scene, "app")]).strip()
+    if who["role"] != "owner":
+        if blocked := owner_only(scene):  # иначе шаги шли бы от имени владельца
+            raise HTTPException(403, "Этот сценарий запускает только владелец: " + "; ".join(blocked))
+        store.log(who["key"], "app", "tool", "scenario_run", {"name": name, "by": who["name"]})
+    text = "".join([p async for p in scenarios.respond("owner", scene, "app")]).strip()  # сценарии — владельца
     return {"ok": True, "text": text}
 
 
@@ -383,6 +562,17 @@ async def scenario_enabled(name: str, body: EnabledIn, user: str = Depends(auth)
         raise HTTPException(409, str(e)) from e
 
 
+@app.delete("/scenarios/{name}")
+async def scenario_delete(name: str, user: str = Depends(auth)):
+    _scenario(name)
+    try:
+        scenarios.delete(name)
+    except (ScenarioError, OSError) as e:
+        raise HTTPException(400, str(e)) from e
+    store.log(user, "app", "tool", "scenario_delete", {"name": name})
+    return {"ok": True}
+
+
 async def _panel(call):
     try:
         return await call
@@ -391,57 +581,285 @@ async def _panel(call):
 
 
 @app.get("/me")
-async def me(role: str = Depends(auth_any)):
+async def me(who: dict = Depends(auth_any)):
     """Кто подключился: приложение по роли решает, какой интерфейс показать."""
-    return {"role": role, "name": settings.assistant_name}
+    return {"role": who["role"], "user": who["name"], "name": settings.assistant_name}
 
 
 @app.get("/home")
-async def home_overview(role: str = Depends(auth_any)):
+async def home_overview(who: dict = Depends(auth_any)):
     """Вкладка «Дом»: устройства по комнатам, службы производителей, найденное в сети.
 
-    «Простому» профилю — только устройства, открытые ассистенту, без служб и настроек.
+    Жильцу — весь дом без учётных записей служб и мастера добавления; простому профилю — только то,
+    что открыто ассистенту.
     """
     overview = await _panel(panel.overview())
-    return overview if role == "owner" else simple_view(overview)
+    return {"owner": overview, "resident": resident_view(overview)}.get(who["role"]) or simple_view(overview)
+
+
+class WebhookIn(BaseModel):
+    event: str = "home"
+    message: str = ""
+    scenario: str = ""
+    announce: bool = True
+    notify: bool = True
+    priority: int = 4  # 5 — тревога (протечка, дым): озвучивается даже в тихие часы
 
 
 @app.post("/home/entity/{entity_id}")
-async def home_act(entity_id: str, body: HomeActIn, role: str = Depends(auth_any)):
-    if role != "owner":
-        if not panel._index:
+async def home_act(entity_id: str, body: HomeActIn, who: dict = Depends(auth_any)):
+    if who["role"] == "simple" or settings.confirm_entities:
+        if not panel._index and panel.enabled:
             await _panel(panel.overview())
-        if not panel.allowed(entity_id):
-            raise HTTPException(403, "этому профилю это устройство недоступно")
-    store.log(role, "app", "tool", "home_panel", {"entity_id": entity_id, "action": body.action, "value": body.value})
+    if who["role"] == "simple" and not panel.allowed(entity_id):
+        raise HTTPException(403, "этому профилю это устройство недоступно")
+    store.log(who["key"], "app", "tool", "home_panel",
+              {"entity_id": entity_id, "action": body.action, "value": body.value, "by": who["name"]})
+    try:
+        service_call(entity_id, body.action, body.value)
+    except PanelError as e:
+        raise HTTPException(400, str(e)) from e
+    if settings.confirm_entities:
+        known = panel._index.get(entity_id)
+        friendly = (known[0].get("name") or known[0].get("original_name") or entity_id) if known else entity_id
+        if home_needs_confirm(body.action, (entity_id, friendly), settings.confirm_entities):
+            approved = await confirms.ask(
+                f"Подтвердить: {friendly} → {body.action}?",
+                f"Устройство: {entity_id} (запросил: {who['name']})",
+                timeout=120.0,
+                channel="home",
+            )
+            if not approved:
+                raise HTTPException(403, "действие не подтверждено владельцем")
     return await _panel(panel.act(entity_id, body.action, body.value))
 
 
+@app.post("/home/webhook")
+async def home_webhook(
+    body: WebhookIn,
+    authorization: str = Header(default=""),
+    x_jarvis_token: str = Header(default=""),
+):
+    """Входящий вебхук из автоматизаций Home Assistant (датчики протечки, дыма, двери, стирки)."""
+    wh_tok = settings.webhook_token
+    by_header = bool(wh_tok and x_jarvis_token and hmac.compare_digest(x_jarvis_token.encode(), wh_tok.encode()))
+    by_bearer_wh = bool(wh_tok and _same(authorization, wh_tok))
+    by_owner = _same(authorization, settings.api_token)
+    if not (by_header or by_bearer_wh or by_owner):
+        raise HTTPException(401, "неверный токен вебхука")
+    event = (body.event or "home").strip()[:80]
+    msg = body.message.strip()[:500]
+    prio = min(max(body.priority, 1), 5)
+    urgent = prio >= 5
+    store.log("webhook", "home", "alert", f"webhook:{event}",
+              {"event": event, "message": msg, "scenario": body.scenario, "priority": prio})
+    announced = False
+    if msg:
+        if urgent:
+            bus.publish({"type": "health", "text": f"⚠️ {msg}"})
+        if body.notify and notifier.available:
+            with contextlib.suppress(Exception):
+                await notifier.send(msg, title="Умный дом", priority=prio, private=not urgent)
+        if body.announce:
+            with contextlib.suppress(Exception):
+                announced = await voice.announce(msg, urgent=urgent)
+    scenario_text = ""
+    if body.scenario.strip():
+        sc = scenarios.get(body.scenario.strip())
+        if sc is None:
+            raise HTTPException(404, f"сценарий не найден: {body.scenario.strip()}")
+        scenario_text = "".join([p async for p in scenarios.respond("owner", sc, "webhook")]).strip()
+    return {"ok": True, "announced": announced, "scenario_text": scenario_text}
+
+
 @app.post("/home/entity/{entity_id}/say")
-async def home_say(entity_id: str, body: SayIn, user: str = Depends(auth)):
+async def home_say(entity_id: str, body: SayIn, who: dict = Depends(household)):
     """Произнести текст на колонке (Яндекс Станция)."""
-    store.log(user, "app", "tool", "home_say", {"entity_id": entity_id, "text": body.text[:300]})
+    store.log(who["key"], "app", "tool", "home_say", {"entity_id": entity_id, "text": body.text[:300], "by": who["name"]})
     return await _panel(panel.say(entity_id, body.text))
+
+
+@app.post("/home/entity/{entity_id}/remote")
+async def home_remote(entity_id: str, body: RemoteKeyIn, who: dict = Depends(household)):
+    """Кнопка пульта телевизора Android TV."""
+    store.log(who["key"], "app", "tool", "home_remote",
+              {"entity_id": entity_id, "command": body.command, "repeats": body.repeats, "by": who["name"]})
+    return await _panel(panel.remote_key(entity_id, body.command, body.repeats))
+
+
+@app.post("/home/entity/{entity_id}/app")
+async def home_app(entity_id: str, body: RemoteAppIn, who: dict = Depends(household)):
+    """Запустить приложение или видео YouTube на телевизоре Android TV."""
+    store.log(who["key"], "app", "tool", "home_tv_app",
+              {"entity_id": entity_id, "app": body.app[:200], "by": who["name"]})
+    return await _panel(panel.remote_app(entity_id, body.app))
+
+
+# --- настройки из приложения -----------------------------------------------------------------------
+
+@app.post("/client-log")
+async def client_log_write(request: Request, authorization: str = Header(default="")):
+    """Ошибка из приложения → data/logs/client.jsonl. Без токена тоже принимается (сбой входа важен), но с пределом."""
+    source = request.client.host if request.client else "?"
+    if not client_log.allowed(source):
+        raise HTTPException(429, "слишком много записей — подождите минуту")
+    raw = await request.body()
+    if len(raw) > 16_000:
+        raise HTTPException(413, "запись слишком большая")
+    try:
+        entry = json.loads(raw or b"{}")
+    except ValueError:
+        raise HTTPException(400, "нужен JSON") from None
+    if not isinstance(entry, dict):
+        raise HTTPException(400, "нужен JSON-объект")
+    who = who_of(authorization)
+    client_log.write(entry, source, who["key"] if who else "anonymous")
+    return {"ok": True}
+
+
+@app.get("/client-log")
+async def client_log_read(limit: int = 100, user: str = Depends(auth)):
+    """Последние ошибки приложения — для разбора."""
+    return client_log.recent(min(max(limit, 1), 500))
+
+
+@app.get("/settings")
+async def settings_get(user: str = Depends(auth)):
+    """Все настройки, которые можно менять из приложения: значение, источник (.env, приложение, по умолчанию).
+
+    Значений ключей и токенов здесь нет — только «задан» или «не задан».
+    """
+    return overrides.describe()
+
+
+@app.put("/settings")
+async def settings_put(body: SettingsIn, user: str = Depends(auth)):
+    try:
+        changed = overrides.save(body.changes)
+    except overrides.SettingsError as e:
+        raise HTTPException(400, str(e)) from e
+    store.log(user, "app", "tool", "settings_save", {"changed": changed})  # какие — да, значения — нет
+    if "JARVIS_WAKE_WORDS" in changed:  # имя и слова активации — сразу: голос, агент, Telegram, сводка
+        settings.rename(overrides.take_live("JARVIS_WAKE_WORDS"))
+        voice.set_wake(WakeWords(settings.wake_list))
+    if "JARVIS_TTS_VOICE" in changed:
+        new_voice = overrides.take_live("JARVIS_TTS_VOICE")
+        object.__setattr__(settings, "tts_voice", new_voice)
+        if hasattr(speech, "set_voice"):
+            speech.set_voice(new_voice)
+    if "JARVIS_QUIET_HOURS" in changed:
+        new_quiet = overrides.take_live("JARVIS_QUIET_HOURS")
+        object.__setattr__(settings, "quiet_hours", new_quiet)
+        voice.quiet_hours = new_quiet
+    if "JARVIS_CONFIRM_ENTITIES" in changed:
+        raw_entities = overrides.take_live("JARVIS_CONFIRM_ENTITIES")
+        items = tuple(x.strip() for x in raw_entities.replace("\n", ";").split(";") if x.strip())
+        object.__setattr__(settings, "confirm_entities", items)
+    if "JARVIS_WEBHOOK_TOKEN" in changed:
+        object.__setattr__(settings, "webhook_token", overrides.take_live("JARVIS_WEBHOOK_TOKEN").strip())
+    return {**overrides.describe(), "changed": changed}
+
+
+@app.post("/settings/restart")
+async def settings_restart(user: str = Depends(auth)):
+    """Перезапустить ядро, чтобы сохранённые настройки вступили в силу. Работает, когда ядро — служба systemd."""
+    if not os.getenv("INVOCATION_ID"):
+        raise HTTPException(409, "ядро запущено не службой systemd — перезапустите его вручную")
+    if not shutil.which("systemctl"):
+        raise HTTPException(409, "нет systemctl — перезапустите ядро вручную")
+    unit = os.getenv("JARVIS_UNIT", "jarvis-core.service")
+    store.log(user, "app", "tool", "core_restart", {})
+
+    async def later():
+        # Ответ должен уйти раньше, чем ядро начнёт останавливаться: systemctl живёт в той же группе процессов,
+        # и systemd завершает его вместе с ядром — дождаться его кода выхода всё равно не получится.
+        await asyncio.sleep(0.5)
+        try:
+            await asyncio.create_subprocess_exec("systemctl", "--user", "--no-block", "restart", unit)
+        except OSError:
+            log.exception("перезапуск ядра не удался")
+
+    _restarts.add(job := asyncio.create_task(later()))
+    job.add_done_callback(_restarts.discard)
+    return {"ok": True}
+
+
+_restarts: set[asyncio.Task] = set()
+
+
+# --- доступ для остальных -------------------------------------------------------------------------
+
+@app.get("/access")
+async def access_list(user: str = Depends(auth)):
+    """Кому выдан доступ и какие приглашения ждут."""
+    return {"users": access.users(), "pending": access.pending(), "roles": ROLES,
+            "simple_token": bool(settings.simple_token)}
+
+
+@app.post("/access/invite")
+async def access_invite(body: InviteIn, user: str = Depends(auth)):
+    """Одноразовый код на десять минут: человек вводит его в приложении и получает свой доступ."""
+    try:
+        made = access.invite(body.name, body.role)
+    except AccessError as e:
+        raise HTTPException(400, str(e)) from e
+    store.log(user, "app", "tool", "access_invite", {"name": made["name"], "role": made["role"]})
+    return made
+
+
+@app.post("/access/invites/cancel")
+async def access_cancel(user: str = Depends(auth)):
+    return {"ok": True, "cancelled": access.cancel_invites()}
+
+
+@app.delete("/access/{user_id}")
+async def access_revoke(user_id: int, user: str = Depends(auth)):
+    """Забрать доступ: токен перестаёт работать сразу, открытые ленты событий закрываются."""
+    gone = next((u for u in access.users() if u["id"] == user_id), None)
+    if gone is None or not access.revoke(user_id):
+        raise HTTPException(404, "нет такого доступа")
+    for ws in list(live.pop(user_id, ())):
+        with contextlib.suppress(Exception):
+            await ws.close(code=4401)
+    store.log(user, "app", "tool", "access_revoke", {"name": gone["name"], "role": gone["role"]})
+    return {"ok": True}
+
+
+_redeem_lock = asyncio.Lock()
+
+
+@app.post("/access/redeem")
+async def access_redeem(body: RedeemIn):
+    """Вход по коду от владельца — без токена. Неверные коды считаются; пять подряд закрывают вход на минуту."""
+    if not settings.api_token:
+        raise HTTPException(503, "JARVIS_API_TOKEN не задан — HTTP API выключен")
+    async with _redeem_lock:  # подбор кода параллельными запросами не обходит счётчик
+        try:
+            made = access.redeem(body.code)
+        except AccessError as e:
+            raise HTTPException(403, str(e)) from e
+    store.log(f"{made['role']}:{made['id']}", "app", "tool", "access_redeem", {"name": made["name"], "role": made["role"]})
+    return made
 
 
 _help_at = 0.0
 
 
 @app.post("/help")
-async def call_for_help(role: str = Depends(auth_any)):
+async def call_for_help(who: dict = Depends(auth_any)):
     """Кнопка «Позвать» в простом профиле: владелец получает уведомление и слышит фразу. Не чаще раза в 30 секунд."""
     global _help_at
     now = asyncio.get_running_loop().time()
     if now - _help_at < 30:
         return {"ok": True, "repeated": True}
     _help_at = now
-    text = "🆘 Вас зовут: в приложении нажали «Позвать»."
-    store.log(role, "app", "alert", "help", text)
+    text = "🆘 Вас зовут: в приложении нажали «Позвать»" + (f" ({who['name']})." if who["id"] > 0 else ".")
+    store.log(who["key"], "app", "alert", "help", text)
     bus.publish({"type": "health", "text": text})
     if notifier.available:
-        await notifier.send(text, title="Jarvis", priority=5)
+        await notifier.send(text, title="Jarvis", priority=5, private=False)
     with contextlib.suppress(Exception):
-        await voice.announce("Вас зовут.")
+        await voice.announce("Вас зовут.", urgent=True)
     return {"ok": True, "repeated": False}
 
 
@@ -474,24 +892,169 @@ async def home_flow_answer(flow_id: str, body: FlowIn, user: str = Depends(auth)
     return await _panel(panel.flow(flow_id, body.data))
 
 
+# --- Claude Code в проектах (coderun.py); всё — только владельцу --------------------------------------
+
+class ProjectIn(BaseModel):
+    path: str
+    id: str | None = None
+    sensitive: bool = False
+
+
+class PinIn(BaseModel):
+    test_cmd: str | None = None
+    build_cmd: str | None = None
+    python: str | None = None
+    deps_links: list[str] | None = None
+    ship: str | None = None
+    allow_tracked_secrets: bool | None = None
+    expected_hash: str
+
+
+class RunIn(BaseModel):
+    task: str
+    budget_usd: float | None = None
+
+
+class ProposeIn(BaseModel):
+    mode: str | None = None
+    subject: str | None = None
+
+
+async def _code(call):
+    """Отказ запуска (CodeError) — тем же кодом HTTP и текстом."""
+    try:
+        return await call if asyncio.iscoroutine(call) else call
+    except CodeError as e:
+        raise HTTPException(e.status, e.message) from e
+
+
+def _call(fn, *args, **kw):
+    try:
+        return fn(*args, **kw)
+    except CodeError as e:
+        raise HTTPException(e.status, e.message) from e
+
+
+@app.get("/code/status")
+async def code_status(user: str = Depends(auth)):
+    return runner.status()
+
+
+@app.post("/code/probe", status_code=202)
+async def code_probe(user: str = Depends(auth)):
+    """Проба песочницы (около $0.05–0.2). Итог — событием code_probe и в GET /code/status."""
+    _call(runner.start_probe)
+    store.log(user, "app", "tool", "code_probe_start", {})
+    return {"ok": True}
+
+
+@app.get("/projects/candidates")
+async def project_candidates(user: str = Depends(auth)):
+    return await _code(runner.candidates())
+
+
+@app.post("/projects", status_code=201)
+async def project_add(body: ProjectIn, user: str = Depends(auth)):
+    return await _code(runner.add_project(body.path, body.id, body.sensitive))
+
+
+@app.patch("/projects/{project_id}/code")
+async def project_pin(project_id: str, body: PinIn, user: str = Depends(auth)):
+    changes = body.model_dump(exclude_unset=True)
+    expected = changes.pop("expected_hash")
+    return _call(runner.patch_project, project_id, changes, expected)
+
+
+@app.post("/projects/{project_id}/check-tests", status_code=202)
+async def project_check_tests(project_id: str, user: str = Depends(auth)):
+    _call(runner.check_tests, project_id)
+    return {"ok": True}
+
+
+@app.get("/projects/{project_id}/runs")
+async def project_runs(project_id: str, limit: int = 20, user: str = Depends(auth)):
+    return [r.public() for r in runner.list(project_id, max(1, min(limit, 100)))]
+
+
+@app.post("/projects/{project_id}/runs", status_code=202)
+async def project_run_start(project_id: str, body: RunIn, user: str = Depends(auth)):
+    run = await _code(runner.start(project_id, body.task, body.budget_usd))
+    return run.public()
+
+
+@app.get("/runs")
+async def runs_list(active: int = 0, limit: int = 30, user: str = Depends(auth)):
+    if active:
+        return runner.active()
+    return [r.public() for r in runner.list(None, max(1, min(limit, 100)))]
+
+
+def _run(run_id: str):
+    run = runner.get(run_id)
+    if run is None:
+        raise HTTPException(404, "нет такого запуска")
+    return run
+
+
+@app.get("/runs/{run_id}")
+async def run_get(run_id: str, after: int = 0, user: str = Depends(auth)):
+    return {"run": _run(run_id).public(), "steps": runner.steps(run_id, after)}
+
+
+@app.get("/runs/{run_id}/diff", response_class=PlainTextResponse)
+async def run_diff(run_id: str, file: str = "", stat: int = 0, user: str = Depends(auth)):
+    return PlainTextResponse(await _code(runner.diff(run_id, file or None, bool(stat))))
+
+
+@app.post("/runs/{run_id}/cancel")
+async def run_cancel(run_id: str, user: str = Depends(auth)):
+    return (await _code(runner.cancel(run_id))).public()
+
+
+@app.post("/runs/{run_id}/continue", status_code=202)
+async def run_continue(run_id: str, body: RunIn, user: str = Depends(auth)):
+    return (await _code(runner.follow_up(run_id, body.task, body.budget_usd))).public()
+
+
+@app.post("/runs/{run_id}/propose", status_code=202)
+async def run_propose(run_id: str, body: ProposeIn, user: str = Depends(auth)):
+    run = await _code(runner.propose(run_id, body.mode, body.subject))
+    return {"confirm_id": run.confirm_id, "run": run.public()}
+
+
+@app.post("/runs/{run_id}/discard")
+async def run_discard(run_id: str, user: str = Depends(auth)):
+    return (await _code(runner.discard(run_id))).public()
+
+
 @app.websocket("/events/ws")
 async def events_ws(ws: WebSocket):
     """Живая лента: реплики из всех каналов, вызовы инструментов, запросы подтверждения.
 
-    «Простому» профилю идут только изменения открытых ему устройств: ни разговоров, ни журнала.
+    Жильцу — изменения в доме и звонки будильников; простому профилю — только изменения открытых ему
+    устройств. Разговоров, журнала и подтверждений не видит никто, кроме владельца.
     """
-    role = await ws_auth(ws, ("owner", "simple"))
-    if role is None:
+    who = await ws_auth(ws, ("owner", "resident", "simple"))
+    if who is None:
         return
-    owner = role == "owner"
+    role = who["role"]
+    if who["id"] > 0:
+        live.setdefault(who["id"], set()).add(ws)
     q = bus.subscribe()
     try:
-        await ws.send_text(json.dumps({"type": "hello", "pending": confirms.pending() if owner else []}, ensure_ascii=False))
+        hello = ({"type": "hello", "pending": confirms.pending(), "runs": runner.active()} if role == "owner"
+                 else {"type": "hello", "pending": []})
+        await ws.send_text(json.dumps(hello, ensure_ascii=False))
 
         def visible(event: dict) -> bool:
-            if owner:
+            # Владельцу — всё. Остальным — только дом и звонки: запуски кода (code_run, code_step, code_probe,
+            # code_check), журнал и подтверждения до них не доходят.
+            kind = event.get("type")
+            if role == "owner":
                 return True
-            if event.get("type") != "home":
+            if role == "resident":
+                return kind == "home" or kind == "alert"
+            if kind != "home":
                 return False
             item = event.get("item")
             return bool(event.get("reload")) or bool(item and item.get("exposed") and item.get("control"))
@@ -507,13 +1070,17 @@ async def events_ws(ws: WebSocket):
                 pass
 
         tasks = [asyncio.create_task(pump()), asyncio.create_task(drain())]
-        _, rest = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        done, rest = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         for t in rest:
             t.cancel()
             with contextlib.suppress(BaseException):
                 await t
+        for t in done:  # клиент ушёл — это не ошибка; иначе asyncio пишет «exception was never retrieved»
+            if not t.cancelled() and t.exception() is not None and not isinstance(t.exception(), (WebSocketDisconnect, OSError)):
+                log.warning("лента событий: %r", t.exception())
     finally:
         bus.unsubscribe(q)
+        live.get(who["id"], set()).discard(ws)
 
 
 @app.websocket("/voice/ws")

@@ -115,6 +115,19 @@ def test_overview_lists_vendor_services_and_found_devices_once():
     assert got["discovered"] == [{"flow_id": "F1", "handler": "upnp", "title": "Роутер"}]  # повтор и переавторизация убраны
 
 
+def test_overview_coalesces_concurrent_requests():
+    panel, sent, calls = make()
+
+    async def burst():
+        return await asyncio.gather(panel.overview(), panel.overview(), panel.overview())
+
+    a, b, c = asyncio.run(burst())
+    assert a == b == c
+    # три одновременных открытия вкладки открыли только один сокет и сделали два параллельных REST-запроса
+    assert sum(1 for s in sent if "address" in s) == 1
+    assert len(calls) == 2
+
+
 def test_commands_map_to_home_assistant_services():
     assert service_call("light.lamp", "on") == ("light", "turn_on", {"entity_id": "light.lamp"})
     assert service_call("light.lamp", "brightness", 40) == ("light", "turn_on", {"entity_id": "light.lamp", "brightness_pct": 40})
@@ -347,7 +360,7 @@ def test_rename_move_and_voice_names_go_to_the_registry():
     assert got == {"ok": True, "changed": ["aliases", "area_id", "name"]}
     update = next(m for m in sent if m.get("type") == "config/entity_registry/update")
     assert update == {"id": 1, "type": "config/entity_registry/update", "entity_id": "light.lamp",
-                      "name": "Торшер у дивана", "area_id": "kitchen", "aliases": ["Лампа", "лампа", "ночник"]}
+                      "name": "Торшер у дивана", "area_id": "kitchen", "aliases": ["лампа", "ночник"]}  # «Лампа» = «лампа»
     assert reset == [1]                                          # голос сразу узнаёт новые имена
 
 

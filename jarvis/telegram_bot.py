@@ -51,6 +51,9 @@ def build(settings: Settings, brain: Brain, speech: SpeechKit, confirms=None, sc
         if not q.from_user or q.from_user.id not in settings.telegram_allowed or confirms is None:
             return await q.answer("Нет доступа")
         _, cid, verdict = q.data.split(":", 2)
+        item = confirms.get(cid)
+        if item is not None and not item.allows("telegram"):  # отвечать можно только в приложении
+            return await q.answer("Подтвердите в приложении")
         ok = confirms.resolve(cid, verdict == "y", by="telegram")
         await q.answer("Принято" if ok else "Уже неактуально")
         if q.message:

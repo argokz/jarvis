@@ -101,7 +101,7 @@ def test_api_messages_and_live_events(core):
     api, client = core
     assert client.get("/messages").status_code == 401
     with client.websocket_connect("/events/ws?token=t0k") as ws:
-        assert ws.receive_json() == {"type": "hello", "pending": []}
+        assert ws.receive_json() == {"type": "hello", "pending": [], "runs": []}  # владельцу — и запуски кода
         api.store.log("owner", "telegram", "user", payload="привет из телеграма")
         api.store.log("owner", "voice-agent", "user", payload="внутреннее")
         api.store.log("owner", "telegram", "assistant", payload={"text": "привет!", "cost_usd": 0.01})
@@ -147,3 +147,48 @@ def test_cors_allows_tauri_origin(core):
     assert r.headers.get("access-control-allow-origin") == "http://tauri.localhost"
     r = client.options("/messages", headers={"Origin": "https://evil.example", "Access-Control-Request-Method": "GET"})
     assert "access-control-allow-origin" not in r.headers
+
+
+async def test_push_does_not_carry_private_text():
+    """Ответ агента или сводка дня — в Telegram целиком, в push (ntfy, часто чужой сервер) — только заголовок."""
+    pushed, sent = [], []
+
+    def handler(req: httpx.Request):
+        pushed.append(json.loads(req.content))
+        return httpx.Response(200)
+
+    class Bot:
+        async def send_message(self, chat, text, reply_markup=None):
+            sent.append(text)
+
+    n = Notifier("https://ntfy.example", "jarvis-x", client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    await n.send("Готово: анализы в пятницу, пароль от роутера 1234", title="Задача готова")
+    assert pushed[-1]["title"] == "Задача готова" and pushed[-1]["message"] == "Подробности — в приложении Jarvis."
+    n.use_telegram(Bot(), [42])
+    await n.send("Сводка: врач в 9:00", title="Сводка дня")
+    assert pushed[-1]["message"] == "Подробности — в Telegram." and sent == ["Сводка: врач в 9:00"]
+    await n.send("⚠️ Голос: не отвечает.", title="Jarvis: состояние", private=False)
+    assert pushed[-1]["message"] == "⚠️ Голос: не отвечает."
+
+
+async def test_failed_service_is_reported_to_telegram_and_push():
+    """systemd: OnFailure → python -m jarvis.failure jarvis-core.service — ядро упало и не поднимается."""
+    from types import SimpleNamespace as NS
+
+    from jarvis import failure
+    seen = []
+
+    def handler(req: httpx.Request):
+        seen.append((req.url.host, req.url.path, json.loads(req.content)))
+        return httpx.Response(200, json={"ok": True})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    s = NS(ntfy_url="https://ntfy.example", ntfy_topic="jarvis-x", ntfy_token="", telegram_token="T0K",
+           telegram_allowed=frozenset({42}))
+    assert await failure.notify("jarvis-core.service", s, client) is True
+    (tg_host, tg_path, tg), (push_host, _, push) = seen
+    assert tg_host == "api.telegram.org" and tg_path == "/botT0K/sendMessage" and tg["chat_id"] == 42
+    assert tg["text"].startswith("⚠️ Ядро Jarvis") and "systemctl --user restart jarvis-core.service" in tg["text"]
+    assert push_host == "ntfy.example" and push["priority"] == 5 and push["message"] == tg["text"]
+    nothing = NS(ntfy_url="", ntfy_topic="", ntfy_token="", telegram_token="", telegram_allowed=frozenset())
+    assert await failure.notify("jarvis-core.service", nothing, client) is False

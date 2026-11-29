@@ -10,7 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from jarvis.speech import SpeechError
-from jarvis.status import CHECK_PHRASE, Status
+from jarvis.status import CHECK_PHRASE, Status, Watch, parse_volume
 from jarvis.store import Store
 
 
@@ -34,21 +34,25 @@ class FakeSpeech:
 def settings(tmp_path, **kw):
     base = dict(assistant_name="Клод", model="agent-model", router_model="fast-model", pc_control=False,
                 yandex_music_token="", vault=tmp_path, open_roots=(), browser=False, browser_dir=Path("/nope"),
-                screen=False, notion_token="", telegram_token="", telegram_allowed=frozenset())
+                screen=False, notion_token="", telegram_token="", telegram_allowed=frozenset(), weather_place="", daily_budget_usd=10.0)
     return SimpleNamespace(**{**base, **kw})
 
 
-def make(tmp_path, alive=("stt.test", "tts.test"), speech=None, env=None, **kw):
+def make(tmp_path, alive=("stt.test", "tts.test"), speech=None, env=None, mic=None, mics=0, **kw):
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.host not in alive:
             raise httpx.ConnectError("refused")
         return httpx.Response(404)  # сервер без /health всё равно жив
 
     (tmp_path / "10_Projects").mkdir(exist_ok=True)
-    voice = SimpleNamespace(sessions=set(), wake=SimpleNamespace(phrases=["клод"]))
+    voice = SimpleNamespace(sessions=set(range(mics)), wake=SimpleNamespace(phrases=["клод"]))
+
+    async def system_mic():
+        return mic  # настоящий wpctl в тестах не вызывается
     return Status(settings(tmp_path, **kw), Store(tmp_path / "j.db"), speech or FakeSpeech(), home=None, tunes=None,
                   scenarios=None, scheduler=None, voice=voice, notifier=None,
-                  client=httpx.AsyncClient(transport=httpx.MockTransport(handler)), env=(env or {}).get)
+                  client=httpx.AsyncClient(transport=httpx.MockTransport(handler)), env=(env or {}).get,
+                  mic=system_mic)
 
 
 def by_id(report):
@@ -63,18 +67,20 @@ def test_everything_optional_is_off_or_waits_for_setup(tmp_path):
     assert f["voice"]["state"] == "ready" and "xenia" in f["voice"]["note"]
     assert f["schedule"]["state"] == "ready" and f["home"]["state"] == "setup"
     assert {f[k]["state"] for k in ("pc", "music", "files", "browser", "screen")} == {"off"}
-    assert {f[k]["state"] for k in ("notion", "telegram", "push")} == {"setup"}
+    assert {f[k]["state"] for k in ("notion", "telegram", "push", "weather")} == {"setup"}
+    assert "Город для погоды" in f["weather"]["hint"]
     assert all(not f[k]["tries"] for k in f if f[k]["state"] != "ready")  # пробовать можно только рабочее
 
 
 def test_enabled_features_offer_phrases_and_say_which_model_answers(tmp_path):
     report = asyncio.run(make(tmp_path, env={"ANTHROPIC_API_KEY": "k"}, pc_control=True, screen=True,
-                              open_roots=(tmp_path,), notion_token="n").collect())
+                              open_roots=(tmp_path,), notion_token="n", weather_place="Алматы").collect())
     f = by_id(report)
     assert f["agent"]["state"] == "ready" and f["agent"]["tries"][0]["via"] == "agent"
     assert [t["via"] for t in f["schedule"]["tries"]] == ["fast", "fast"]
     assert f["pc"]["state"] == "ready" and f["screen"]["tries"][0]["via"] == "agent"
     assert f["files"]["state"] == "ready" and f["notion"]["state"] == "ready"
+    assert f["weather"]["state"] == "ready" and "Алматы" in f["weather"]["note"] and f["weather"]["tries"]
     assert "разрешение" in f["screen"]["tries"][0]["effect"]  # побочное действие названо заранее
 
 
@@ -96,7 +102,7 @@ def test_agent_spending_today_counts_turns_and_survives_cut_records(tmp_path):
     st.store.log("owner", "app", "assistant", payload={"cost_usd": 0.0421, "text": "я" * 5000})  # запись обрезана
     st.store.log("owner", "voice", "assistant", payload={"text": "запись без цены"})
     st.store.log("owner", "app", "assistant", payload={"cost_usd": None, "text": "сценарий"})
-    assert asyncio.run(st.collect())["spent_today"] == {"usd": 0.0721, "turns": 2}
+    assert asyncio.run(st.collect())["spent_today"] == {"usd": 0.0721, "turns": 2, "cap": 10.0}
     assert st.store.spent(st._clock() + 60) == (0.0, 0)
 
 
@@ -154,7 +160,7 @@ class Said:
     def __init__(self):
         self.sent = []
 
-    async def send(self, text, title="Jarvis", priority=3):
+    async def send(self, text, title="Jarvis", priority=3, private=True):
         self.sent.append(text)
 
 
@@ -199,3 +205,28 @@ def test_backup_state_is_part_of_the_report(tmp_path):
     st.backup.make()
     f = by_id(asyncio.run(st.collect()))["backup"]
     assert f["state"] == "ready" and "Копий: 1" in f["note"]
+
+
+def test_volume_of_the_system_microphone_is_parsed():
+    assert parse_volume("Volume: 0.25\n") == {"volume": 0.25, "muted": False}
+    assert parse_volume("Volume: 0.00 [MUTED]\n") == {"volume": 0.0, "muted": True}
+    assert parse_volume("Translate ID error") is None
+
+
+def test_voice_is_down_when_the_microphone_is_muted_or_silent(tmp_path):
+    f = by_id(asyncio.run(make(tmp_path, mics=1, mic={"volume": 0.0, "muted": True}).collect()))["voice"]
+    assert f["state"] == "down" and "выключен в системе" in f["note"] and "настройках звука" in f["hint"]
+    f = by_id(asyncio.run(make(tmp_path, mics=1, mic={"volume": 0.02, "muted": False}).collect()))["voice"]
+    assert f["state"] == "down" and "на громкости 2 %" in f["note"]
+    f = by_id(asyncio.run(make(tmp_path, mics=1, mic={"volume": 0.4, "muted": False}).collect()))["voice"]
+    assert f["state"] == "ready"
+    # микрофон не подключён или громкость узнать нельзя — не поломка
+    assert by_id(asyncio.run(make(tmp_path, mics=0, mic={"volume": 0.0, "muted": True}).collect()))["voice"]["state"] == "ready"
+    assert by_id(asyncio.run(make(tmp_path, mics=1, mic=None).collect()))["voice"]["state"] == "ready"
+
+
+def test_watch_reports_a_muted_microphone(tmp_path):
+    w = Watch(make(tmp_path, mics=1, mic={"volume": 0.0, "muted": True}), notifier=None)
+    assert asyncio.run(w.check()) == []
+    said = asyncio.run(w.check())
+    assert len(said) == 1 and "Микрофон этого компьютера выключен" in said[0]

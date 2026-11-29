@@ -3,7 +3,7 @@ id: my-project
 status: active            # active | paused | archived
 stack: [vue3, vite, fastapi, postgres]
 repo: git@github.com:me/my-project.git
-local_path: D:/projects/my-project
+local_path: ~/projects/my-project
 default_branch: main
 test_cmd: "pnpm test && pytest -q"
 deploy:

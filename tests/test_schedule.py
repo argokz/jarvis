@@ -498,3 +498,22 @@ def test_api_lists_stops_snoozes_and_cancels(core):
     assert client.delete(f"/schedule/{alarm['id']}", headers=H).status_code == 200
     assert client.delete(f"/schedule/{alarm['id']}", headers=H).status_code == 404
     assert [i["id"] for i in client.get("/schedule", headers=H).json()] == [timer["id"]]
+
+
+async def test_a_stuck_client_does_not_delay_the_alarm(w, monkeypatch):
+    """Уснувший телефон на связи: будильник уходит на телефон сразу, остальные клиенты звонят без задержки."""
+    from jarvis import schedule as sched
+    monkeypatch.setattr(sched, "SINK_TIMEOUT", 0.05)
+
+    async def stuck(event):
+        await asyncio.sleep(3600)
+
+    w.s.sinks.insert(0, stuck)
+    await w.s.call("schedule_set", {"kind": "alarm", "at": "07:00"})
+    item = w.s.active()[0]
+    started = asyncio.get_running_loop().time()
+    await w.go(hours=17)
+    assert asyncio.get_running_loop().time() - started < 1
+    assert w.events == [("ringing", item["id"])]          # второй клиент получил звонок
+    assert w.notifier.alerts == [(item["id"], "Будильник на 7:00.", 5, True)]
+    assert w.state(item["id"]) == "ringing"

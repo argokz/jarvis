@@ -35,6 +35,9 @@ class Config:
     vad_threshold: float = 0.5
     listen_timeout_ms: int = 5000          # ждать начала речи после wake word
     followup_ms: int = 5000                # после ответа слушать продолжение без wake word (0 — выкл.)
+    # Динамик и комната звучат ещё немного после конца воспроизведения: без паузы клиент записывал
+    # хвост своего ответа как продолжение разговора.
+    reply_tail_ms: int = 400
     end_silence_ms: int = 500              # тишина, после которой реплика считается законченной
     max_utterance_ms: int = 25000
     preroll_frames: int = 4                # ~320 мс до начала речи, чтобы не съедать первый слог
@@ -56,6 +59,10 @@ class Config:
     # «Джарвис, который час» доходило «Кторый час». Поэтому к фразе прикладывается звук до неё.
     phrase_preroll_frames: int = 20        # ~1,6 с
     phrase_max_ms: int = 15000
+    # Перебить по имени, пока звучит ответ («Клод, хватит»): запись идёт вместе с эхом ответа, ядро ищет в
+    # ней обращение. Включается, когда ядро умеет (barge в hello) и обращение разбирается в тексте.
+    barge_phrase: bool = False
+    barge_max_ms: int = 6000               # длинный кусок режется с нахлёстом в phrase_preroll_frames
     debug: bool = False                    # печатать и фразы без обращения
 
 
@@ -232,6 +239,10 @@ class Conversation:
         self.turn_done = False
         self.no_followup = False           # ядро попросило не слушать продолжение после этого ответа
         self._audio_turn: int | None = None
+        self.quiet_ms = self.cfg.reply_tail_ms  # сколько прошло с конца своего звука
+        self.barge: list[np.ndarray] | None = None  # запись речи поверх ответа
+        self.barge_pre: collections.deque = collections.deque(maxlen=self.cfg.phrase_preroll_frames)
+        self.barge_run = self.barge_quiet = 0
         self._reset_listen(0)
 
     # состояния
@@ -260,6 +271,22 @@ class Conversation:
             await self.send(json.dumps({"type": "cancel"}))
         self.turn, self.turn_done = None, False
         self.passive = False
+
+    async def _on_barge(self, data: dict) -> None:
+        if data.get("ignored") or data.get("turn") != self.turn or self.state != WAITING:
+            if self.cfg.debug and data.get("text"):
+                self.log(f"   (во время ответа: {data['text']})")
+            return
+        self.log(f"вы (перебили): {data.get('text', '')}")
+        command = data.get("command") or ""
+        await self.interrupt()
+        self.barge = None
+        if data.get("stop"):
+            self.state = IDLE          # «хватит» — просто замолчать
+        elif command:
+            await self.send_text(command)
+        else:
+            self.listen()              # только позвали — сигнал и запись вопроса
 
     async def dismiss(self) -> None:
         """Enter, пока звенит: выключить без слов. Звук смолкнет, когда ядро пришлёт stop."""
@@ -292,6 +319,30 @@ class Conversation:
             self.player.play(pcm)
             self.cycle_until = self.clock() + self._seconds(pcm)
 
+    async def _barge_tick(self, frame: np.ndarray, playing: bool) -> None:
+        """Пока звучит ответ: речь в комнате — кусками ядру, оно ищет в ней обращение по имени."""
+        speech = self.vad.prob(frame) >= self.cfg.vad_threshold
+        if self.barge is None:
+            if not playing:
+                self.barge_pre.clear()
+                self.barge_run = 0
+                return
+            self.barge_pre.append(frame)
+            self.barge_run = self.barge_run + FRAME_MS if speech else 0
+            if self.barge_run >= self.cfg.passive_ms:
+                self.barge, self.barge_quiet = list(self.barge_pre), 0
+            return
+        self.barge.append(frame)
+        self.barge_quiet = 0 if speech else self.barge_quiet + FRAME_MS
+        full = len(self.barge) * FRAME_MS >= self.cfg.barge_max_ms
+        if self.barge_quiet >= self.cfg.phrase_end_silence_ms or full:
+            pcm = np.concatenate(self.barge).astype(np.int16).tobytes()
+            # свой голос звучит без пауз: режем с нахлёстом, чтобы имя на стыке кусков не потерялось
+            self.barge = self.barge[-self.cfg.phrase_preroll_frames:] if full else None
+            self.barge_run = 0
+            await self.send(json.dumps({"type": "barge", "turn": self.turn}))
+            await self.send(pcm)
+
     def _seconds(self, pcm: bytes) -> float:
         return len(pcm) / 2 / (getattr(self.ring, "rate", None) or 22050)
 
@@ -305,13 +356,17 @@ class Conversation:
         self.state = WAITING
         self.turn, self.turn_done = self.requests, False
         self.speech_run_ms = 0
+        self.barge, self.barge_run = None, 0
+        self.barge_pre.clear()
 
     # кадры с микрофона
     async def on_frame(self, frame: np.ndarray) -> None:
         playing = self.player.playing
-        if self.state != LISTENING and not playing:  # записанное в фразу и свой голос сюда не попадают
+        self.quiet_ms = 0 if playing else self.quiet_ms + FRAME_MS
+        echo = playing or self.quiet_ms < self.cfg.reply_tail_ms  # свой голос или его хвост в комнате
+        if self.state != LISTENING and not echo:  # записанное в фразу и свой голос сюда не попадают
             self.heard.append(frame)
-        elif playing:
+        elif echo:
             self.heard.clear()
         score = self.wake.score(frame)  # модель должна видеть непрерывный поток
         thr = self.cfg.wake_threshold_playing if playing else self.cfg.wake_threshold
@@ -338,7 +393,9 @@ class Conversation:
                     await self.interrupt()
                     self.listen(beep=False)
                     return
-            if self.turn_done and not playing:
+            if self.cfg.barge_phrase and self.cfg.barge_in == "wake":
+                await self._barge_tick(frame, playing)
+            if self.turn_done and not echo:
                 if self.passive:  # ответили на «стоп» или промолчали на шум — продолжения не ждём
                     self.passive = False
                     self.passive_misses = self.passive_misses + 1 if self.ringing else 0
@@ -427,6 +484,9 @@ class Conversation:
             return
         if kind == "audio" and "alert" in data:
             self._alert_audio = True
+            return
+        if kind == "barge":
+            await self._on_barge(data)
             return
         if turn is None or turn != self.turn:
             if kind == "audio":
@@ -530,6 +590,7 @@ async def run(args) -> None:
                 rings[player.rate] = RingSound(player.rate, args.alarm_sound)
             names = hello.get("wake") or []
             cfg.phrase_wake = args.wake != "model" and bool(names)
+            cfg.barge_phrase = cfg.phrase_wake and bool(hello.get("barge"))
             if args.wake != "model" and not names:
                 print("⚠  Ядро не разбирает обращение в тексте (нужно своё распознавание, JARVIS_STT_URL). "
                       + ("Остаётся «Hey Jarvis»." if args.wake == "both" else "Запустите с --wake model."))
@@ -710,8 +771,41 @@ def mic_test(args) -> None:
     print("\n".join(["Итог:", *[f"  ⚠  {p}" for p in problems]]) if problems else "Итог: микрофон в порядке.")
 
 
+def single_instance(path: str | None = None):
+    """Один голосовой клиент на пользователя: второй слушал бы тот же микрофон, и ядро отвечало бы дважды.
+
+    Держит блокировку файла, пока процесс жив (снимается сама при выходе или падении). Возвращает открытый
+    файл, который нужно хранить, или None, если клиент уже запущен.
+    """
+    import fcntl
+
+    path = path or os.path.join(os.getenv("XDG_RUNTIME_DIR") or "/tmp", "jarvis-voice.lock")
+    lock = open(path, "a+")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        lock.seek(0)
+        other = lock.read().strip()
+        lock.close()
+        return None, other
+    lock.seek(0)
+    lock.truncate()
+    lock.write(str(os.getpid()))
+    lock.flush()
+    return lock, ""
+
+
+def line_buffered(*streams) -> None:
+    """Под systemd вывод не терминал и копится в буфере: журнал службы оставался пустым днями."""
+    for stream in streams:
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(line_buffering=True)
+
+
 def main() -> None:
     from dotenv import load_dotenv
+
+    line_buffered(sys.stdout, sys.stderr)
 
     load_dotenv()
     p = argparse.ArgumentParser(description="Голосовой клиент Jarvis")
@@ -745,6 +839,10 @@ def main() -> None:
         return mic_test(args)
     if not args.token:
         sys.exit("Нужен JARVIS_API_TOKEN (в .env или --token).")
+    lock, other = single_instance()
+    if lock is None:
+        sys.exit(f"Голосовой клиент уже запущен (процесс {other or '?'}): второй слушал бы тот же микрофон, "
+                 "и ассистент отвечал бы дважды. Остановите первый (Ctrl+C или systemctl --user stop jarvis-voice).")
     try:
         asyncio.run(run(args))
     except KeyboardInterrupt:

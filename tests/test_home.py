@@ -50,7 +50,8 @@ async def test_context_lists_tools_and_overview_and_is_cached():
     await home.context()
     assert len(calls) == 3  # второй раз — из кэша
     now[0] = 301
-    await home.context()
+    await home.context()  # устаревший список — сразу, новый грузится в фоне
+    await home._refresh
     assert len(calls) == 6
 
 
@@ -63,6 +64,31 @@ async def test_context_is_none_when_ha_is_down_or_not_configured():
     await home.context()
     assert len(calls) == 2
     assert await Home("", "", client=ha(calls)).context() is None and len(calls) == 2
+
+
+async def test_stale_list_is_used_while_a_new_one_loads_and_survives_a_failure():
+    """Реплика не ждёт HA, когда список устарел, а сбой HA не убирает дом из реплик."""
+    import asyncio
+
+    from jarvis import home as home_mod
+    calls, now, down = [], [0.0], [False]
+    ok, bad = ha(calls), ha(calls, fail=True)
+
+    async def post(*a, **kw):
+        return await (bad if down[0] else ok).post(*a, **kw)
+
+    home = Home("http://ha", "tok", client=NS(post=post), clock=lambda: now[0])
+    first = await home.context()
+    now[0] = 301
+    down[0] = True
+    assert await home.context() == first and len(calls) == 3      # прежний сразу, загрузка — в фоне
+    await home._refresh
+    assert len(calls) == 4                                          # фоновая попытка не удалась
+    assert await home.context() == first and len(calls) == 4      # прежний держится, HA не дёргаем 30 с
+    now[0] = 301 + home_mod.STALE_MAX
+    await home.context()
+    await asyncio.sleep(0)
+    assert await home.context() is None                             # час без HA — дома в репликах нет
 
 
 async def test_call_returns_text_and_error_flag():

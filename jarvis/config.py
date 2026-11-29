@@ -2,17 +2,37 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from dotenv import load_dotenv
 
+from . import overrides, wake
+
 load_dotenv()
+overrides.apply()  # настройки, сохранённые из приложения (data/settings.json), перекрывают .env
 
 
 def _paths(raw: str) -> tuple[Path, ...]:
     """Список папок через «;» (в путях Windows есть «:», поэтому не он)."""
     return tuple(Path(x.strip()).expanduser().resolve() for x in raw.replace("\n", ";").split(";") if x.strip())
+
+
+def _items(raw: str) -> tuple[str, ...]:
+    return tuple(x.strip() for x in raw.replace("\n", ";").split(";") if x.strip())
+
+
+def _on(name: str, default: str = "") -> bool:
+    return os.getenv(name, default).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _num(name: str, default: float) -> float:
+    """Число из окружения; пусто или не число — значение по умолчанию."""
+    try:
+        return float(os.getenv(name, "").strip().replace(",", ".") or default)
+    except ValueError:
+        return default
 
 
 def _ids(raw: str) -> frozenset[int]:
@@ -28,6 +48,9 @@ class Settings:
     effort: str = field(default_factory=lambda: os.getenv("JARVIS_EFFORT", "medium"))
     max_turns: int = field(default_factory=lambda: int(os.getenv("JARVIS_MAX_TURNS", "30")))
     max_budget_usd: float = field(default_factory=lambda: float(os.getenv("JARVIS_MAX_BUDGET_USD", "1.0")))
+    # Потолок расходов за день на агента и быструю модель вместе (0 — без потолка): защита от цикла,
+    # который часами гоняет модель
+    daily_budget_usd: float = field(default_factory=lambda: float(os.getenv("JARVIS_DAILY_BUDGET_USD", "10")))
     # Пауза в разговоре, после которой агент начинает новую сессию (минуты; 0 — не начинать). Кэш запроса живёт
     # пять минут: после паузы вся накопленная переписка оплачивается заново, и чем длиннее сессия, тем дороже ход.
     session_idle: float = field(default_factory=lambda: float(os.getenv("JARVIS_SESSION_IDLE_MIN", "30")) * 60)
@@ -67,12 +90,27 @@ class Settings:
     tts_rate: int = field(default_factory=lambda: int(os.getenv("JARVIS_TTS_RATE", "22050")))
     # Слова активации по распознанному тексту (через запятую); работают только со своим STT
     wake_words: str = field(default_factory=lambda: os.getenv("JARVIS_WAKE_WORDS", "джарвис"))
+    # Тихие часы (например, «23:00-08:00»): фоновые реплики и напоминания идут текстом, без озвучки вслух
+    quiet_hours: str = field(default_factory=lambda: os.getenv("JARVIS_QUIET_HOURS", "").strip())
+
+    @property
+    def wake_list(self) -> list[str]:
+        """Слова активации списком; пусто или одни знаки — «джарвис», иначе голос не откликался бы ни на что."""
+        return [" ".join(re.findall(r"\w+", p)) for p in wake.parse(self.wake_words)] or list(wake.DEFAULT)
 
     @property
     def assistant_name(self) -> str:
         """Как ассистента зовут: первое слово активации."""
-        first = self.wake_words.replace(";", ",").split(",")[0].strip()
-        return first[:1].upper() + first[1:] if first else "Джарвис"
+        first = self.wake_list[0]
+        return first[:1].upper() + first[1:]
+
+    def rename(self, wake_words: str) -> None:
+        """Новые слова активации из приложения — сразу, без перезапуска ядра.
+
+        Settings неизменяемы, но имя читают все (голос, агент, Telegram, сводка) через этот общий объект,
+        поэтому меняется только это поле и только отсюда.
+        """
+        object.__setattr__(self, "wake_words", wake_words)
     speech_lang: str = field(default_factory=lambda: os.getenv(
         "JARVIS_SPEECH_LANG", os.getenv("YANDEX_SPEECHKIT_LANG", "ru-RU")))
     speechkit_key: str = field(default_factory=lambda: os.getenv("YANDEX_SPEECHKIT_API_KEY", ""))
@@ -92,6 +130,8 @@ class Settings:
     router_model: str = field(default_factory=lambda: os.getenv("JARVIS_ROUTER_MODEL", "claude-haiku-5-5"))
     router_effort: str = field(default_factory=lambda: os.getenv("JARVIS_ROUTER_EFFORT", "low"))
     voice_agent_timeout: float = field(default_factory=lambda: float(os.getenv("JARVIS_VOICE_AGENT_TIMEOUT", "25")))
+    # Предел одного хода агента: зависший ход держит очередь голоса, Telegram и чата
+    agent_turn_timeout: float = field(default_factory=lambda: float(os.getenv("JARVIS_AGENT_TURN_TIMEOUT", "600")))
     # Громкость и плееры на ПК, где запущено ядро (wpctl, MPRIS); по умолчанию выключено
     pc_control: bool = field(default_factory=lambda: os.getenv("JARVIS_PC_CONTROL", "").strip().lower()
                              in ("1", "true", "yes", "on"))
@@ -117,9 +157,14 @@ class Settings:
     music_source: str = field(default_factory=lambda: os.getenv("JARVIS_MUSIC_SOURCE", "").strip().lower())
     yandex_music_token: str = field(default_factory=lambda: os.getenv("YANDEX_MUSIC_TOKEN", "").strip())
     station_entity: str = field(default_factory=lambda: os.getenv("JARVIS_STATION_ENTITY", "").strip())
+    tv_entity: str = field(default_factory=lambda: os.getenv("JARVIS_TV_ENTITY", "").strip())
+    # Погода (Open-Meteo, без ключа): город названием или «широта, долгота»; пусто — погоды нет
+    weather_place: str = field(default_factory=lambda: os.getenv("JARVIS_WEATHER_PLACE", "").strip())
     # Живые состояния на вкладке «Дом»: ядро держит подписку на изменения в Home Assistant
     home_live: bool = field(default_factory=lambda: os.getenv("JARVIS_HOME_LIVE", "1").strip().lower()
                             in ("1", "true", "yes", "on"))
+    confirm_entities: tuple[str, ...] = field(default_factory=lambda: _items(os.getenv("JARVIS_CONFIRM_ENTITIES", "")))
+    webhook_token: str = field(default_factory=lambda: os.getenv("JARVIS_WEBHOOK_TOKEN", "").strip())
     # Сторож: раз в столько минут опрашивать серверы речи и Home Assistant и сообщать о поломке (0 — не опрашивать)
     watch_min: float = field(default_factory=lambda: float(os.getenv("JARVIS_WATCH_MIN", "5") or 0))
     # Резервная копия vault и базы: папка (пусто — не делать), сколько архивов хранить, раз во сколько часов
@@ -130,3 +175,23 @@ class Settings:
     backup_hours: float = field(default_factory=lambda: float(os.getenv("JARVIS_BACKUP_HOURS", "24") or 24))
     # Папки на ПК, где агенту разрешено искать и открывать файлы (пусто = выключено)
     open_roots: tuple[Path, ...] = field(default_factory=lambda: _paths(os.getenv("JARVIS_OPEN_ROOTS", "")))
+    # Claude Code в репозиториях проектов (coderun.py). Выключено, пока владелец не включит и не пройдёт проба песочницы
+    code_enabled: bool = field(default_factory=lambda: _on("JARVIS_CODE_ENABLED", "0"))
+    code_roots: tuple[Path, ...] = field(default_factory=lambda: _paths(os.getenv("JARVIS_CODE_ROOTS", "~/projects")))
+    # Отдельный корень для копий запусков: не внутри ~/projects и не в ~/.local/share/jarvis (там данные ядра)
+    runs_dir: Path = field(default_factory=lambda: Path(
+        os.getenv("JARVIS_RUNS_DIR", "").strip() or "~/.local/share/jarvis-runs").expanduser().resolve())
+    code_model: str = field(default_factory=lambda: os.getenv("JARVIS_CODE_MODEL", "").strip()
+                            or os.getenv("JARVIS_MODEL", "claude-sonnet-5-5"))
+    code_budget_usd: float = field(default_factory=lambda: _num("JARVIS_CODE_BUDGET_USD", 2.0))
+    code_budget_max: float = field(default_factory=lambda: _num("JARVIS_CODE_BUDGET_MAX", 5.0))
+    code_max_turns: int = field(default_factory=lambda: int(_num("JARVIS_CODE_MAX_TURNS", 60)))
+    code_wall_min: float = field(default_factory=lambda: _num("JARVIS_CODE_WALL_MIN", 45))
+    code_daily_usd: float = field(default_factory=lambda: _num("JARVIS_CODE_DAILY_USD", 10.0))
+    code_parallel: int = field(default_factory=lambda: int(_num("JARVIS_CODE_PARALLEL", 1)))
+    code_keep: int = field(default_factory=lambda: int(_num("JARVIS_CODE_KEEP", 10)))
+    code_review_h: float = field(default_factory=lambda: _num("JARVIS_CODE_REVIEW_H", 12))
+    # Откуда можно ответить «да» на коммит без push (push и PR — только из приложения): app, telegram
+    code_ship_approvers: frozenset[str] = field(default_factory=lambda: frozenset(
+        x.strip() for x in os.getenv("JARVIS_CODE_SHIP_APPROVERS", "app").split(",")
+        if x.strip() in ("app", "telegram")) | {"app"})

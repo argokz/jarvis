@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import logging
@@ -11,7 +12,7 @@ from datetime import datetime
 
 import anthropic
 
-from . import browser, music, pc, pricing, printing, registry, scenarios, schedule
+from . import browser, music, pc, pricing, printing, registry, scenarios, schedule, tv, weather
 from .agent import Brain
 from .config import Settings
 from .home import READ_ONLY, Home
@@ -60,13 +61,20 @@ SCHEDULE_HINT = """
 PC_HINT = """
 Компьютером управляй сам, без delegate: pc_volume — громкость (по умолчанию музыки и видео, твой голос \
 она не меняет; общую — target system, только если пользователь так и сказал), \
-pc_media — пауза, продолжить, следующий и предыдущий трек, выключить музыку; pc_open_url — открыть сайт \
+pc_media — пауза, продолжить, следующий и предыдущий трек, трек сначала, перемотка вперёд и \
+назад на секунды, выключить музыку; «громче», «тише» — pc_volume; pc_open_url — открыть сайт \
 в браузере; pc_youtube — найти и открыть видео на YouTube в браузере; pc_notify — показать уведомление \
 на экране. Устройство не названо — речь о компьютере{other}.
 """
 MUSIC_HINT = """
 Музыку включай сам инструментом music_play: песня, исполнитель, жанр, «что-нибудь спокойное». Перед \
 music_play ничего не говори: что включилось, прозвучит само. pc_youtube — только когда просят видео.
+"""
+WEATHER_HINT = """
+Погоду узнавай сам инструментом weather, без delegate: «какая погода», «нужен ли зонт», «что завтра». Отвечай по его результату одной-двумя фразами. Если город не назван, а weather ответил, что город не задан, — спроси город.
+"""
+TV_HINT = """
+Телевизором управляй сам инструментом tv_control, без delegate и без Google Cast: включить и выключить (power_on, power_off), громкость и кнопки пульта (key: vol_up, vol_down, mute, play_pause, home, back, up, down, left, right, ok), открыть приложение (app: YouTube, Кинопоиск, VK Видео, Rutube, Иви, Okko, Wink, ТВ) или найти и включить видео YouTube на экране телевизора (youtube с query). Перед tv_control ничего не говори (кроме status): результат прозвучит сам.
 """
 PC_OTHER = "; инструменты Hass для громкости и воспроизведения — только когда названа колонка или телевизор"
 
@@ -100,7 +108,7 @@ DELEGATE = {
     },
 }
 
-READY = schedule.SPOKEN | {"scenario_run", "music_play"}  # результат — фраза, которую остаётся произнести
+READY = schedule.SPOKEN | {"scenario_run", "music_play", "tv_control"}  # результат — фраза, которую остаётся произнести
 MAX_ROUNDS = 3  # запросов к модели на одну реплику: своё действие → при необходимости ответ по результату
 VOICE_SUFFIX = "\n\n(Голосовой запрос: ответь одной–тремя короткими фразами без разметки — ответ будет озвучен.)"
 HISTORY_TURNS = 12
@@ -112,28 +120,42 @@ def stamp(ts: float, text: str) -> str:
     return f"[{datetime.fromtimestamp(ts):%Y-%m-%d %H:%M, %a}] {text}"
 
 
+ROUTER_TIMEOUT = 20.0
+VOICE_LATER_CHARS = 700  # вслух — начало ответа долгой задачи; целиком он в сообщении
+
+
 class VoiceRouter:
     def __init__(self, settings: Settings, brain: Brain, store: Store, notifier: Notifier,
                  client: anthropic.AsyncAnthropic | None = None, home: Home | None = None,
                  computer: pc.PC | None = None, scheduler: schedule.Scheduler | None = None,
-                 scenes: scenarios.Scenarios | None = None, tunes: music.Music | None = None):
+                 scenes: scenarios.Scenarios | None = None, tunes: music.Music | None = None,
+                 sky: weather.Weather | None = None, tv: tv.TV | None = None):
         self.s, self.brain, self.store, self.notifier = settings, brain, store, notifier
         self.home = home            # None — дом только через агента (delegate)
         self.computer = computer    # None — громкость и плееры на ПК выключены
         self.scheduler = scheduler  # None — таймеров, напоминаний и будильников нет
         self.scenes = scenes        # None — сценариев нет
         self.tunes = tunes if tunes is not None and tunes.available else None  # None — музыки нет
+        # Погода есть и без своего города: Open-Meteo без ключа, город можно назвать («погода в Караганде»).
+        # Иначе такой вопрос уходил агенту и искался в интернете дольше, чем голос ждёт.
+        self.sky = sky  # None — погоды нет
+        self.tv = tv if tv is not None and tv.enabled else None  # None — телевизора нет
         self._client = client
         self._background: set[asyncio.Task] = set()
         self._anchor: dict[str, int] = {}  # с какой записи журнала начинается история (см. _window)
         self._warm: tuple[str, float] | None = None  # (отпечаток начала запроса, когда его последний раз читали)
         self._warm_lock = asyncio.Lock()
         self.last_usage: dict[str, int] = {}
+        # Сказать вслух результат долгой задачи, когда он готов: async fn(text) -> bool (услышал ли кто-то).
+        # Ставит ядро (VoiceService.announce); None — только сообщением.
+        self.announce = None
 
     @property
     def client(self) -> anthropic.AsyncAnthropic:
         if self._client is None:  # ленивое создание: без ключа ядро всё равно стартует
-            self._client = anthropic.AsyncAnthropic()
+            # без тайм-аута подвисший запрос держит голос до 10 минут (по умолчанию SDK);
+            # 20 с — на паузу между фрагментами потока, один повтор — на случайный сбой
+            self._client = anthropic.AsyncAnthropic(timeout=ROUTER_TIMEOUT, max_retries=1)
         return self._client
 
     def system(self, home_overview: str | None = None, scenes: str = "") -> str:
@@ -155,10 +177,12 @@ class VoiceRouter:
             name=self.s.assistant_name,
             capabilities=", а также к " + ", ".join(c for c, _ in on) if on else "",
             open_hint="".join(f"; {h}" for _, h in on),
-            home=(OWN_TOOLS if self.scheduler or self.computer or scenes or self.tunes or home_overview is not None
-                  else "")
+            home=(OWN_TOOLS if self.scheduler or self.computer or scenes or self.tunes or self.sky or self.tv
+                  or home_overview is not None else "")
             + (SCHEDULE_HINT if self.scheduler else "")
             + (MUSIC_HINT if self.tunes else "")
+            + (WEATHER_HINT if self.sky else "")
+            + (TV_HINT if self.tv else "")
             + (SCENARIO_HINT.format(list=scenes) if scenes else "")
             + (PC_HINT.format(other="" if home_overview is None else PC_OTHER) if self.computer else "")
             + ("" if home_overview is None else HOME.format(overview=home_overview.strip())),
@@ -235,7 +259,8 @@ class VoiceRouter:
         pc_tools = pc.TOOLS if self.computer else []
         scenes = self.scenes.summary() if self.scenes else ""  # сценариев нет — нет и инструмента
         own_tools = [*(schedule.TOOLS if self.scheduler else []), *([scenarios.RUN_TOOL] if scenes else []),
-                     *([self.tunes.tool()] if self.tunes else []), *pc_tools, *home_tools]
+                     *([self.tunes.tool()] if self.tunes else []), *([weather.TOOL] if self.sky else []),
+                     *([tv.TOOL] if self.tv else []), *pc_tools, *home_tools]
         # Инструменты и подсказка меняются редко — отдельная точка кэша: её читает любой следующий ход,
         # даже когда история уже другая. Вторая точка (cache_control запроса) идёт по концу истории.
         mark = {"type": "ephemeral", **({"ttl": "1h"} if self.s.router_cache_ttl == "1h" else {})}
@@ -276,6 +301,9 @@ class VoiceRouter:
 
     async def respond(self, user_id: str, text: str, channel: str = "voice") -> AsyncIterator[str]:
         """Отдаёт фрагменты ответа по мере генерации — их сразу можно озвучивать."""
+        if refused := pricing.over_daily(self.store, self.s.daily_budget_usd):
+            yield refused
+            return
         system, tools, own, home_names = await self._prefix()  # own — что роутер выполняет сам
         # delegate — тоже в истории: иначе модель видит свой прошлый ответ «нашёл, записал» без вызова
         # рядом и в следующей реплике объявляет, что ничего не делала
@@ -376,6 +404,11 @@ class VoiceRouter:
             return block.name not in schedule.SPOKEN
         if block.name in ("scenario_run", "music_play"):
             return False
+        if block.name == "tv_control":
+            args = block.input if isinstance(block.input, dict) else {}
+            return args.get("action") == "status"
+        if block.name == "weather":
+            return True
         return pc.needs_answer(block.name, block.input if isinstance(block.input, dict) else {})
 
     async def _call(self, user_id: str, channel: str, block, home_names: set[str]) -> dict:
@@ -399,11 +432,23 @@ class VoiceRouter:
                 text, is_error = await self.scenes.execute(scene, channel), False
             except scenarios.ScenarioError as e:
                 text, is_error = str(e), True
+        elif block.name == "weather":
+            try:
+                text, is_error = await self.sky.call(args), False
+            except weather.WeatherError as e:
+                text, is_error = f"Погода недоступна: {e}", True
         elif block.name == "music_play":
             self.brain.journal_note(f"музыка: {args.get('query', '')} ({channel})")
             try:
                 text, is_error = await self.tunes.play(args, channel), False
             except music.MusicError as e:
+                text, is_error = str(e), True
+        elif block.name == "tv_control":
+            if args.get("action") != "status":
+                self.brain.journal_note(f"телевизор: {args.get('action', '')} {args.get('app') or args.get('query') or args.get('key') or ''} ({channel})")
+            try:
+                text, is_error = await self.tv.call(args), False
+            except tv.TVError as e:
                 text, is_error = str(e), True
         else:
             if block.name in ("pc_open_url", "pc_youtube"):
@@ -419,7 +464,15 @@ class VoiceRouter:
 
     async def _delegate(self, user_id: str, task: str, channel: str) -> AsyncIterator[str]:
         self.store.log(user_id, channel, "tool", "delegate", {"task": task[:1500]})
+        busy = getattr(self.brain, "busy", None)
+        queued = busy is not None and busy(user_id)
         job = asyncio.create_task(self.brain.ask(user_id, task + VOICE_SUFFIX, channel=f"{channel}-agent"))
+        if queued:  # агент занят прошлой задачей: эта встанет следом, ответ придёт, когда будет готов
+            said = "Сейчас доделываю прошлое поручение, это возьму следом. " + self._later_where(channel)
+            self.store.log(user_id, channel, "tool_result", "delegate", {"text": said})
+            yield " " + said
+            self._later(job, task, channel)
+            return
         try:
             done, _ = await asyncio.wait({job}, timeout=self.s.voice_agent_timeout)
         except asyncio.CancelledError:  # пользователь перебил — агента останавливаем
@@ -432,19 +485,38 @@ class VoiceRouter:
             yield " " + reply.text
             return
         self.store.log(user_id, channel, "tool_result", "delegate",
-                       {"text": "Агент ещё работает; результат придёт пользователю отдельным сообщением."})
-        where = f"Пришлю результат в {self.notifier.where()}." if self.notifier.available else "Результат будет в журнале."
-        yield " Это займёт больше времени. " + where
-        self._background.add(job)
-        job.add_done_callback(lambda j: self._finished_later(j, task))
+                       {"text": "Агент ещё работает; результат придёт пользователю, когда будет готов."})
+        yield " Это займёт больше времени. " + self._later_where(channel)
+        self._later(job, task, channel)
 
-    def _finished_later(self, job: asyncio.Task, task: str) -> None:
+    def _speaks(self, channel: str) -> bool:
+        return self.announce is not None and channel == "voice"
+
+    def _later_where(self, channel: str) -> str:
+        """Что пообещать: скажу вслух, когда будет готово, и продублирую сообщением."""
+        where = self.notifier.where() if self.notifier.available else ""
+        if self._speaks(channel):
+            return "Скажу, когда будет готово" + (f", и продублирую в {where}." if where else ".")
+        return f"Пришлю результат в {where}." if where else "Результат будет в журнале и в приложении."
+
+    def _later(self, job: asyncio.Task, task: str, channel: str) -> None:
+        self._background.add(job)
+        job.add_done_callback(lambda j: self._finished_later(j, task, channel))
+
+    def _finished_later(self, job: asyncio.Task, task: str, channel: str = "") -> None:
         self._background.discard(job)
         if job.cancelled():
             return
         exc = job.exception()
         text = f"Ошибка: {exc}" if exc else job.result().text
-        t = asyncio.get_running_loop().create_task(self.notifier.send(f"Готово: {task[:100]}\n\n{text}", title="Задача готова"))
+
+        async def deliver():
+            if self._speaks(channel):
+                with contextlib.suppress(Exception):  # не сказали — сообщение всё равно уйдёт
+                    await self.announce(f"Готово. {text[:VOICE_LATER_CHARS]}")
+            await self.notifier.send(f"Готово: {task[:100]}\n\n{text}", title="Задача готова")
+
+        t = asyncio.get_running_loop().create_task(deliver())
         self._background.add(t)
         t.add_done_callback(self._background.discard)
 

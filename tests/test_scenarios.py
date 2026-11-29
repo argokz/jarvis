@@ -693,3 +693,18 @@ def test_api_lists_runs_and_switches_scenarios(core, tmp_path):
     assert off["enabled"] is False
     assert client.post("/scenarios/Таймер чая/run", headers=H).json()["text"] == "Не получилось: сценарий «Таймер чая» выключен."
     assert client.post("/scenarios/Нет такого/enabled", headers=H, json={"enabled": True}).status_code == 404
+
+
+def test_resident_cannot_run_a_scenario_that_acts_as_the_owner(core, tmp_path):
+    """Кнопка жильца не поручает агенту и не трогает компьютер владельца: эти шаги шли бы от его имени."""
+    api, client = core
+    code = client.post("/access/invite", json={"name": "Маша", "role": "resident"}, headers=H).json()["code"]
+    masha = {"Authorization": "Bearer " + client.post("/access/redeem", json={"code": code}).json()["token"]}
+    folder = tmp_path / "vault" / "50_Scenarios"
+    (folder / "Отчёт.md").write_text("---\nphrases: [отчёт]\nsteps:\n  - ask: Какие задачи открыты?\n---\n",
+                                      encoding="utf-8")
+    (folder / "Чай.md").write_text("---\nphrases: [чай]\nsteps:\n  - say: Ставлю чайник\n---\n", encoding="utf-8")
+    api.brain.ask = None  # агента вызывать нельзя
+    r = client.post("/scenarios/Отчёт/run", headers=masha)
+    assert r.status_code == 403 and "только владелец" in r.json()["detail"]
+    assert client.post("/scenarios/Чай/run", headers=masha).json() == {"ok": True, "text": "Ставлю чайник."}

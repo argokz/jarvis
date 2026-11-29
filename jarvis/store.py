@@ -5,6 +5,7 @@ import json
 import re
 import sqlite3
 import time
+from datetime import datetime, timedelta
 from pathlib import Path
 
 COST = re.compile(r'"cost_usd": ([0-9.eE+-]+)')
@@ -16,6 +17,9 @@ class Store:
         path.parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
         self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA synchronous=NORMAL")   # безопасно с WAL и заметно быстрее при частых записях в журнал
+        self.db.execute("PRAGMA temp_store=MEMORY")
+        self.db.execute("PRAGMA busy_timeout=5000")
         # По умолчанию WAL сливается в базу раз в 1000 страниц (4 МБ): при редких записях весь журнал неделями
         # лежит в файле -wal, и копия одного jarvis.db оказывается пустой. Сливаем каждые 100 страниц и при старте.
         self.db.execute("PRAGMA wal_autocheckpoint=100")
@@ -27,9 +31,21 @@ class Store:
             CREATE TABLE IF NOT EXISTS journal(
                 id INTEGER PRIMARY KEY, ts REAL NOT NULL, user_id TEXT NOT NULL,
                 channel TEXT, kind TEXT NOT NULL, name TEXT, payload TEXT);
+            -- Claude Code в проектах (coderun.py): закреплённые настройки проекта, запуски, проба песочницы
+            CREATE TABLE IF NOT EXISTS code_projects(
+                id TEXT PRIMARY KEY, path TEXT, repo_url TEXT, slug TEXT, default_branch TEXT, test_cmd TEXT,
+                build_cmd TEXT, python TEXT, deps_links TEXT, ship TEXT, can_push INT, visibility TEXT,
+                sensitive INT, allow_tracked_secrets INT, pin_hash TEXT, pinned_at REAL);
+            CREATE TABLE IF NOT EXISTS code_runs(
+                id TEXT PRIMARY KEY, project TEXT, state TEXT, data TEXT, created REAL, updated REAL);
+            CREATE TABLE IF NOT EXISTS code_probe(
+                cli_version TEXT PRIMARY KEY, ok INT, report TEXT, ts REAL);
             """
         )
         self.db.execute("CREATE INDEX IF NOT EXISTS journal_ts ON journal(ts)")  # расход за день, записи за период
+        self.db.execute("CREATE INDEX IF NOT EXISTS journal_user_id ON journal(user_id, id DESC)")  # история диалога
+        self.db.execute("CREATE INDEX IF NOT EXISTS journal_kind_id ON journal(kind, id DESC)")     # замеры голоса
+        self.db.execute("CREATE INDEX IF NOT EXISTS code_runs_project ON code_runs(project, created)")
         if "cost" not in {r[1] for r in self.db.execute("PRAGMA table_info(sessions)")}:
             self.db.execute("ALTER TABLE sessions ADD COLUMN cost REAL NOT NULL DEFAULT 0")
 
@@ -78,7 +94,12 @@ class Store:
         for id_, ts, channel, kind, payload in reversed(cur.fetchall()):
             text = _text(payload)
             if text.strip():
-                out.append({"id": id_, "ts": ts, "channel": channel, "role": kind, "text": text})
+                row: dict = {"id": id_, "ts": ts, "channel": channel, "role": kind, "text": text}
+                if kind == "assistant" and payload and (found := COST.search(payload)):
+                    cost = float(found[1])
+                    if cost > 0:
+                        row["cost_usd"] = cost
+                out.append(row)
         return out
 
     def dialogue(self, user_id: str, limit: int = 36) -> list[dict]:
@@ -105,6 +126,67 @@ class Store:
             if found and float(found[1]) > 0:  # прогрев кэша — расход, но не ход
                 total, turns = total + float(found[1]), turns + (kind == "assistant")
         return round(total, 4), turns
+
+    def spending(self, days: int = 14, now: float | None = None) -> dict:
+        """Разбивка расходов за последние days суток: по дням, контурам (быстрая/агент/код) и доле кэша."""
+        days = max(1, min(days, 90))
+        today = datetime.fromtimestamp(time.time() if now is None else now).replace(
+            hour=0, minute=0, second=0, microsecond=0,
+        )
+        start = today - timedelta(days=days - 1)
+        by_day = {(start + timedelta(days=i)).strftime("%Y-%m-%d"): [0.0, 0] for i in range(days)}
+        by_source = {"fast": 0.0, "agent": 0.0, "code": 0.0, "prewarm": 0.0}
+        by_channel: dict[str, float] = {}
+        c_read = c_write = c_in = 0
+
+        for ts, channel, kind, payload in self.db.execute(
+                "SELECT ts, channel, kind, payload FROM journal WHERE kind IN ('assistant','prewarm') AND ts>=? "
+                "AND payload LIKE '%cost_usd%'", (start.timestamp(),)):
+            found = COST.search(payload or "")
+            cost = float(found[1]) if found else 0.0
+            data = None
+            if payload and '"tokens"' in payload:
+                try:
+                    data = json.loads(payload)
+                except ValueError:
+                    data = None
+            tok = data.get("tokens") if isinstance(data, dict) and isinstance(data.get("tokens"), dict) else None
+            if tok:
+                c_read += int(tok.get("cache_read_input_tokens") or 0)
+                c_write += int(tok.get("cache_creation_input_tokens") or 0)
+                c_in += int(tok.get("input_tokens") or 0)
+            if cost <= 0:
+                continue
+            day_key = datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
+            if day_key in by_day:
+                by_day[day_key][0] += cost
+                by_day[day_key][1] += int(kind == "assistant")
+            ch = (channel or "other").removesuffix("-agent")
+            by_channel[ch] = round(by_channel.get(ch, 0.0) + cost, 6)
+            if kind == "prewarm":
+                by_source["prewarm"] += cost
+            elif channel == "code-agent":
+                by_source["code"] += cost
+            elif tok is not None:
+                by_source["fast"] += cost
+            else:
+                by_source["agent"] += cost
+
+        denom = c_read + c_write + c_in
+        series = [{"date": d, "usd": round(v[0], 4), "turns": v[1]} for d, v in by_day.items()]
+        return {
+            "days": series,
+            "total_usd": round(sum(x["usd"] for x in series), 4),
+            "total_turns": sum(x["turns"] for x in series),
+            "by_source": {k: round(v, 4) for k, v in by_source.items()},
+            "by_channel": {k: round(v, 4) for k, v in sorted(by_channel.items(), key=lambda x: -x[1])},
+            "cache": {
+                "read_tokens": c_read,
+                "write_tokens": c_write,
+                "input_tokens": c_in,
+                "hit_share": round(c_read / denom, 3) if denom > 0 else None,
+            },
+        }
 
     def timings(self, limit: int = 50) -> dict:
         """Замеры голосовых ответов (kind=timing): медиана каждой стадии и доля ответов с тёплым кэшем."""

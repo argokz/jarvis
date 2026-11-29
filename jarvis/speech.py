@@ -66,14 +66,17 @@ class SpeechKit:
             raise SpeechError(f"SpeechKit STT вернул {r.status_code}: {r.text[:200]}")
         return (r.json().get("result") or "").strip()
 
-    async def synthesize(self, text: str) -> bytes:
+    async def synthesize(self, text: str, voice: str = "") -> bytes:
         """Возвращает PCM16 моно с частотой self.tts_rate."""
-        data = {"text": text[:4900], "lang": self.lang, "voice": self.voice, "format": "lpcm",
+        data = {"text": text[:4900], "lang": self.lang, "voice": voice or self.voice, "format": "lpcm",
                 "sampleRateHertz": str(self.tts_rate), **self._common()}
         r = await self._client.post(TTS_URL, headers=self._headers(), data=data)
         if r.status_code != 200:
             raise SpeechError(f"SpeechKit TTS вернул {r.status_code}: {r.text[:200]}")
         return r.content
+
+    def set_voice(self, voice: str) -> None:
+        self.voice = voice or "alena"
 
 
 def pcm_to_wav(pcm: bytes, rate: int) -> bytes:
@@ -154,7 +157,7 @@ class LocalSpeech:
                             if s.get("no_speech_prob", 0) <= NO_SPEECH_MAX).strip()
         return (body.get("text") or "").strip()
 
-    async def synthesize(self, text: str) -> bytes:
+    async def synthesize(self, text: str, voice: str = "") -> bytes:
         """Возвращает PCM16 моно с частотой self.tts_rate."""
         if self.tts_openai:
             url, body = self.tts_url, {"input": text[:4900], "response_format": "wav"}
@@ -162,8 +165,9 @@ class LocalSpeech:
                 body["model"] = self.tts_model
         else:
             url, body = f"{self.tts_url}/synthesize", {"text": text[:4900]}
-        if self.tts_voice:
-            body["voice"] = self.tts_voice
+        chosen = voice or self.tts_voice
+        if chosen:
+            body["voice"] = chosen
         try:
             r = await self._client.post(url, json=body)
         except httpx.HTTPError as e:
@@ -175,6 +179,9 @@ class LocalSpeech:
             # Клиенты узнают частоту из hello до синтеза — несовпадение исказит скорость речи.
             raise SpeechError(f"TTS вернул {rate} Гц, а JARVIS_TTS_RATE={self.tts_rate}")
         return pcm
+
+    def set_voice(self, voice: str) -> None:
+        self.tts_voice = voice
 
 
 def make_speech(s: Settings) -> SpeechKit | LocalSpeech:

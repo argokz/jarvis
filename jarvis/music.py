@@ -36,8 +36,25 @@ SEARCH_TIMEOUT = 20.0
 FAIL_FAST = 3.0      # ffplay вышел с ошибкой раньше — поток не открылся
 MAX_FAILS = 3        # столько треков подряд не открылось — дальше не пробуем
 HOLD_MAX = 120.0     # музыка молчит ради ассистента не дольше: если о ней забыли, продолжит сама
+TAIL = 5.0           # трек кончился раньше своей длины больше чем на столько — поток оборвался, а не доиграл
+MAX_RESUMES = 3      # столько раз за трек продолжаем оборванный поток с того же места
+# Яндекс рвёт соединение, которое читают в темпе звучания, примерно через 30 секунд; ffplay принимал
+# обрыв за конец трека. С этими флагами он сам переподключается и докачивает с того же байта.
+RECONNECT = ("-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_on_network_error", "1",
+             "-reconnect_delay_max", "5")
 STATION_TIMEOUT = 10.0
 WAVE = "user:onyourwave"
+WAVE_FROM = "radio-mobile-user-onyourwave-default"   # откуда запущена волна — так её подписывает и сам Яндекс
+# Запросы после words(): какие из них — «Моя волна», лайки и личные плейлисты из ленты Яндекса
+WAVE_QUERIES = {"", "волна", "волну", "моя волна", "мою волну", "моя волна яндекса", "мою волну яндекса",
+                "волна яндекса", "волну яндекса", "яндекс волна", "яндекс волну", "моя радиоволна"}
+LIKE_QUERIES = {"любимое", "мое любимое", "мне нравится", "мои лайки", "лайкнутые", "понравившиеся",
+                "любимые", "мои любимые", "любимые треки", "мои любимые треки", "любимые песни",
+                "мои любимые песни", "моя музыка", "мою музыку", "мои треки", "моя коллекция", "мою коллекцию"}
+DAILY = {"плейлист дня": "playlistOfTheDay", "мой плейлист дня": "playlistOfTheDay",
+         "дежавю": "neverHeard", "плейлист дежавю": "neverHeard",
+         "премьера": "recentTracks", "плейлист премьера": "recentTracks",
+         "тайник": "missedLikes", "плейлист тайник": "missedLikes"}
 
 
 class MusicError(Exception):
@@ -118,6 +135,11 @@ class Yandex:
 
     def __init__(self, token: str, factory=None):
         self.token, self._factory, self._client = token, factory, None
+        self._batch, self._wave = None, []   # текущая порция «Моей волны»: её id и треки
+
+    def endless(self, query: str) -> bool:
+        """Волна не кончается: когда заиграл последний трек очереди, more() подгружает следующую порцию."""
+        return words(query) in WAVE_QUERIES
 
     @property
     def available(self) -> bool:
@@ -142,11 +164,25 @@ class Yandex:
     async def _found(self, client, query: str) -> list:
         """Что играть по запросу: «моя волна», «любимое» либо лучший результат поиска и то, что с ним связано."""
         q = words(query)
-        if q in ("", "волна", "моя волна", "мою волну"):
-            return [s.track for s in (await client.rotor_station_tracks(WAVE)).sequence]
-        if q in ("любимое", "мое любимое", "мне нравится", "мои лайки", "любимые треки"):
+        if q in WAVE_QUERIES:
+            res = await client.rotor_station_tracks(WAVE)
+            self._batch = getattr(res, "batch_id", None)
+            with contextlib.suppress(Exception):   # отметка «волну включили» — для рекомендаций, не обязательна
+                await client.rotor_station_feedback_radio_started(station=WAVE, from_=WAVE_FROM, batch_id=self._batch)
+            self._wave = [s.track for s in res.sequence]
+            return self._wave
+        if q in LIKE_QUERIES:
             likes = await client.users_likes_tracks()
-            return await client.tracks([t.track_id for t in likes.tracks[:QUEUE[self.name]]])
+            found = await client.tracks([t.track_id for t in likes.tracks[:QUEUE[self.name] * 2]])
+            # в лайках бывают главы аудиокниг и выпуски подкастов — это не музыка
+            return [t for t in found if getattr(t, "type", None) in (None, "music")][:QUEUE[self.name]]
+        if q in DAILY:
+            with contextlib.suppress(Exception):   # ленты нет — ищем как обычный запрос
+                feed = await client.feed()
+                mine = next((p.data for p in feed.generated_playlists if p.type == DAILY[q]), None)
+                if mine is not None:
+                    shorts = (mine.tracks or await mine.fetch_tracks_async())[:QUEUE[self.name]]
+                    return await client.tracks([t.track_id for t in shorts])
         res = await client.search(query)
         best, tracks = (res.best, res.tracks.results if res.tracks else []) if res else (None, [])
         kind, item = (best.type, best.result) if best else ("", None)
@@ -172,6 +208,22 @@ class Yandex:
             raise MusicError(f"Яндекс Музыка не ответила: {str(e)[:150] or type(e).__name__}") from e
         return [t for t in map(self._track, found[:limit * 2]) if t][:limit]
 
+    async def more(self, last: Track) -> list[Track]:
+        """Следующая порция «Моей волны». Без отметок «трек начат» Яндекс повторяет почти ту же порцию."""
+        try:
+            client = await self.client()
+            for t in self._wave:
+                with contextlib.suppress(Exception):
+                    await client.rotor_station_feedback_track_started(station=WAVE, track_id=t.track_id,
+                                                                      batch_id=self._batch)
+            res = await client.rotor_station_tracks(WAVE, queue=last.ref)
+        except Exception as e:
+            log.warning("Яндекс Музыка, волна: %r", e)
+            raise MusicError(f"Яндекс Музыка не дала продолжение волны: {str(e)[:150] or type(e).__name__}") from e
+        self._batch = getattr(res, "batch_id", None)
+        self._wave = [s.track for s in res.sequence]
+        return [t for t in map(self._track, self._wave) if t]
+
     async def resolve(self, track: Track) -> str:
         try:
             infos = await (await self.client()).tracks_download_info(track.ref)
@@ -182,6 +234,11 @@ class Yandex:
             raise MusicError(f"Яндекс Музыка не отдала трек «{track.label}»") from e
 
 
+def mmss(seconds: float) -> str:
+    m, s = divmod(int(seconds), 60)
+    return f"{m}:{s:02d}"
+
+
 # --- проигрыватель --------------------------------------------------------------------------
 
 def gain(level: int) -> int:
@@ -190,7 +247,8 @@ def gain(level: int) -> int:
 
 
 async def ffplay(url: str, offset: float, volume: int = 100):
-    args = ["ffplay", "-nodisp", "-autoexit", "-loglevel", "error", *(["-ss", f"{offset:.1f}"] if offset > 0 else []),
+    args = ["ffplay", "-nodisp", "-autoexit", "-loglevel", "error", *(RECONNECT if url.startswith("http") else ()),
+            *(["-ss", f"{offset:.1f}"] if offset > 0 else []),
             *(["-volume", str(volume)] if volume < 100 else [])]
     env = {**os.environ, "SDL_APP_NAME": "Jarvis — музыка"}  # так поток подписан в микшере
     try:
@@ -224,6 +282,8 @@ class Player:
         self._task: asyncio.Task | None = None
         self._warm: asyncio.Task | None = None   # адрес потока запрашивается заранее, пока ассистент говорит
         self._held = False                   # молчим ради ассистента; release() продолжит
+        self._more = None                    # откуда брать продолжение очереди (волна); None — очередь конечна
+        self._growing: asyncio.Task | None = None
         self._hold_timer: asyncio.TimerHandle | None = None
 
     @property
@@ -268,9 +328,12 @@ class Player:
                 self.state = "stopped"
 
     async def _loop(self, gen: int) -> None:
-        fails, retried = 0, False
+        fails, retried, resumes = 0, False, 0
         while gen == self._gen:
             track = self.queue[self.index]
+            if self._more is not None and self.index + 1 >= len(self.queue) and self._growing is None:
+                # заиграл последний трек — следующую порцию просим сейчас, чтобы «дальше» было куда
+                self._growing = asyncio.get_running_loop().create_task(self._grow(self._more))
             code, played, problem = 1, 0.0, ""
             try:
                 if self._warm is not None:
@@ -297,6 +360,14 @@ class Player:
                 log.warning("музыка: %s", e)
                 problem, retried = str(e), True  # адреса или программы нет вовсе — повторять нечего
             self._proc, self._started = None, None
+            reached = self.offset + played
+            if (played >= FAIL_FAST and track.duration and reached < track.duration - TAIL
+                    and resumes < MAX_RESUMES):
+                # ffplay вышел посреди трека, хоть и с кодом 0: поток оборвался. Свежий адрес — и дальше
+                log.warning("музыка: поток «%s» оборвался на %.0f с из %.0f, продолжаем", track.label,
+                            reached, track.duration)
+                self.offset, track.url, resumes, retried = reached, "", resumes + 1, False
+                continue
             if code != 0 and played < FAIL_FAST:
                 if not retried:       # адрес потока мог устареть: один раз запрашиваем заново
                     track.url, retried = "", True
@@ -305,18 +376,52 @@ class Player:
                 self.error = problem or f"не удалось проиграть «{track.label}»"
             else:
                 fails = 0
-            retried, self.offset = False, 0.0
+            retried, resumes, self.offset = False, 0, 0.0
+            if self.index + 1 >= len(self.queue) and self._growing is not None:
+                with contextlib.suppress(Exception):
+                    await self._growing
+                if gen != self._gen:
+                    return
             if self.index + 1 >= len(self.queue) or fails >= MAX_FAILS:
                 self.state = "stopped"
                 return
             self.index += 1
 
     # --- управление -------------------------------------------------------------------------
-    def play(self, tracks: list[Track]) -> None:
+    async def _grow(self, more) -> None:
+        try:
+            fresh = await more(self.queue[-1])
+            if more is self._more:          # пока ждали, могли включить другое
+                recent = {t.ref for t in self.queue[-50:]}
+                self.queue += [t for t in fresh if t.ref not in recent]
+        except Exception as e:
+            log.warning("музыка: продолжение очереди: %s", e)
+        finally:
+            if more is self._more:
+                self._growing = None
+
+    async def _after_growth(self, gen: int) -> None:
+        if self._growing is None:
+            self._growing = asyncio.get_running_loop().create_task(self._grow(self._more))
+        with contextlib.suppress(Exception):
+            await self._growing
+        if gen != self._gen:
+            return
+        if self.index + 1 < len(self.queue):
+            self.index += 1
+            self._launch()
+        else:
+            self.error = "волна не дала новых треков"
+            self.state = "stopped"
+
+    def play(self, tracks: list[Track], more=None) -> None:
+        """more(последний трек) → следующие треки: очередь без конца, как «Моя волна»."""
         self.queue, self.index, self.offset, self.error = list(tracks), 0, 0.0, ""
+        self._more, self._growing = more, None
         self._launch()
 
     def stop(self) -> None:
+        self._more, self._growing = None, None
         self._halt()
         self.state, self.queue, self.index, self.offset = "stopped", [], 0, 0.0
 
@@ -327,8 +432,9 @@ class Player:
         place = f" ({self.index + 1} из {len(self.queue)})" if len(self.queue) > 1 else ""
         return ("Играет: " if self.state == "playing" else "На паузе: ") + track.label + place
 
-    def control(self, action: str) -> str:
-        """pause, play, toggle, next, previous, stop — для активного проигрывателя."""
+    def control(self, action: str, seconds: float | None = None) -> str:
+        """pause, play, toggle, next, previous, stop, restart — трек сначала, seek — на seconds секунд
+        вперёд (меньше нуля — назад). Для активного проигрывателя."""
         if action == "toggle":
             action = "pause" if self.state == "playing" else "play"
         if action == "stop":
@@ -346,15 +452,40 @@ class Player:
             if self.state == "paused":
                 self._launch()
             return "Играет: " + self.current.label
+        if action in ("seek", "restart"):
+            return self._seek(action, seconds)
         step = {"next": 1, "previous": -1}.get(action)
         if step is None:
             raise MusicError(f"неизвестное действие: {action}")
         if self.index + step >= len(self.queue):
+            if self._more is not None:   # волна: новая порция ещё в пути — играем, как только придёт
+                self._halt()
+                self.state, self.offset = "playing", 0.0
+                self._task = asyncio.get_running_loop().create_task(self._after_growth(self._gen))
+                return "Подбираю, что дальше."
             self.stop()
             return "Это был последний трек в очереди, музыка остановлена."
         self.index, self.offset = max(0, self.index + step), 0.0
         self._launch()
         return "Играет: " + self.current.label
+
+    def _seek(self, action: str, seconds: float | None) -> str:
+        track = self.current
+        if action == "seek":
+            if not seconds:
+                raise MusicError("на сколько перемотать: нужно seconds, меньше нуля — назад")
+            if not track.duration:
+                return "Это прямой эфир, его не перемотать."
+        if self.state == "playing":
+            self._keep_position()
+        where = 0.0 if action == "restart" else max(0.0, self.offset + float(seconds))
+        if track.duration and where >= track.duration - 1:   # дальше конца — следующий трек
+            return self.control("next")
+        self.offset = where
+        if self.state == "playing":
+            self._launch()       # ffplay заново с нужной секунды; пока ассистент говорит — после него
+        what = "сначала" if action == "restart" else f"с {mmss(where)}"
+        return ("Играет " if self.state == "playing" else "На паузе, продолжит ") + f"{what}: {track.label}"
 
     # --- тишина ради ассистента -------------------------------------------------------------
     def set_level(self, level: int | None = None, muted: bool | None = None) -> None:
@@ -385,6 +516,7 @@ class Player:
         if self.state == "playing":
             self._keep_position()
             self._halt()
+            log.info("музыка: тише ради ассистента, «%s» с %.0f с", self.current.label, self.offset)
 
     def release(self) -> None:
         if self._hold_timer:
@@ -393,7 +525,10 @@ class Player:
         if self._held:
             self._held = False
             if self.state == "playing":
+                log.info("музыка: продолжаю «%s» с %.0f с", self.current.label, self.offset)
                 self._launch()
+            else:
+                log.info("музыка: ассистент договорил, музыка не играет (%s)", self.state)
 
 
 # --- Яндекс Станция -------------------------------------------------------------------------
@@ -473,7 +608,8 @@ class Music:
                      f"{self.default}, другой — только если пользователь его назвал.")
             props["source"] = {"type": "string", "enum": list(self.sources)}
         if "yandex" in self.sources:
-            text += " Яндекс Музыка знает запросы «моя волна» и «моё любимое»."
+            text += (" Яндекс Музыка знает запросы «моя волна» (играет без конца), «моё любимое», "
+                     "«плейлист дня», «дежавю», «премьера», «тайник» — передавай их так, без лишних слов.")
         return {"name": "music_play", "description": text,
                 "input_schema": {"type": "object", "properties": props, "required": ["query"]}}
 
@@ -491,8 +627,10 @@ class Music:
         name = args.get("source") or self.default
         if name not in self.sources:
             raise MusicError(f"источник «{name}» не подключён; есть: {', '.join(self.sources)}")
-        tracks = await self.sources[name].search(query, QUEUE[name])
+        source = self.sources[name]
+        tracks = await source.search(query, QUEUE[name])
         if not tracks:
             raise MusicError(f"по запросу «{query}» ничего не нашлось")
-        self.player.play(tracks)
+        endless = getattr(source, "endless", None)
+        self.player.play(tracks, source.more if endless and endless(query) else None)
         return spoken(tracks[0].label)

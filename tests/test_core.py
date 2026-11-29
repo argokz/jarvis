@@ -33,6 +33,7 @@ def test_registry(vault):
     assert ps["clinic-portal"]["_open_tasks"] == 2
     assert ps["clinic-portal"]["last_touched"] == "2026-11-14"
     assert ps["broken"]["status"] == "error"
+    assert ps["broken"]["_file"] == "10_Projects/broken.md" and ps["broken"]["_open_tasks"] == 0
     s = registry.summary(list(ps.values()))
     assert "clinic-portal [SENSITIVE]" in s
     assert "clinic-portal" in registry.details(list(ps.values()), "clinic")
@@ -46,13 +47,30 @@ def test_registry(vault):
     ("Write", {"file_path": "00_Inbox/x.md"}, True),
     ("Write", {"file_path": "90_Agent/policies.md"}, False),
     ("Edit", {"file_path": ".obsidian/app.json"}, False),
+    ("Write", {"file_path": ".git"}, False),
+    ("Read", {"file_path": ".claude/settings.local.json"}, False),
     ("Write", {}, False),
     ("Grep", {"pattern": "x"}, True),
     ("Grep", {"pattern": "x", "path": "/"}, False),
+    ("Grep", {"pattern": "x", "glob": "../secret*"}, False),
     ("Glob", {"pattern": "**/*.md", "path": "10_Projects"}, True),
+    ("Glob", {"pattern": "../../*"}, False),
+    ("Glob", {"pattern": "/etc/*"}, False),
+    ("Glob", {"pattern": "~/.ssh/*"}, False),
 ])
 def test_check_path(vault, tool, inp, ok):
     assert (check_path(vault, tool, inp) is None) is ok
+
+
+def test_registry_cache_isolates_mutations_and_picks_up_edits(vault):
+    first = registry.load_projects(vault)
+    first[0]["status"] = "mutated"
+    second = {p["id"]: p for p in registry.load_projects(vault)}
+    assert second["clinic-portal"]["status"] == "active"
+    note = vault / "10_Projects" / "clinic-portal.md"
+    note.write_text(note.read_text(encoding="utf-8").replace("status: active", "status: paused"), encoding="utf-8")
+    third = {p["id"]: p for p in registry.load_projects(vault)}
+    assert third["clinic-portal"]["status"] == "paused"
 
 
 def test_symlink_escape(vault, tmp_path):

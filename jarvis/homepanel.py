@@ -14,6 +14,8 @@ from urllib.parse import urlsplit
 import httpx
 import websockets
 
+from . import tv
+
 log = logging.getLogger("jarvis.homepanel")
 TIMEOUT = 10.0   # облачные устройства отвечают не сразу
 ASSISTANT = "conversation"   # так Home Assistant называет встроенный Assist; его же видит MCP-сервер
@@ -24,7 +26,7 @@ REGISTRY_EVENTS = ("entity_registry_updated", "device_registry_updated", "area_r
 RELOAD_PAUSE = 1.5   # перезагрузка службы шлёт десятки таких событий подряд — ждём, пока стихнет
 
 # Чем можно управлять с вкладки. Замков и сигнализаций здесь нет: им нужно подтверждение, а не кнопка.
-CONTROLS = frozenset({"light", "switch", "fan", "cover", "climate", "media_player", "vacuum", "humidifier",
+CONTROLS = frozenset({"light", "switch", "fan", "cover", "climate", "media_player", "remote", "vacuum", "humidifier",
                       "scene", "script", "button", "input_boolean"})
 # Что стоит показывать из датчиков: остальное (сила сигнала, версии прошивки) — шум.
 SENSORS = frozenset({"temperature", "humidity", "battery", "power", "energy", "door", "window", "motion",
@@ -64,9 +66,16 @@ def clean(value, limit: int, what: str) -> str:
     if not isinstance(value, str):
         raise PanelError(f"{what}: нужна строка")
     text = " ".join(value.split())
-    if len(text) > limit or any(ord(c) < 32 for c in text):
+    if any(ord(c) < 32 or ord(c) == 127 for c in text):
+        raise PanelError(f"{what}: только буквы, цифры и знаки препинания")
+    if len(text) > limit:
         raise PanelError(f"{what}: не длиннее {limit} знаков")
     return text
+
+
+def same(text: str) -> str:
+    """Как Home Assistant сравнивает имена для голоса: без учёта регистра и лишних пробелов."""
+    return " ".join(text.split()).casefold()
 
 
 def service_call(entity_id: str, action: str, value=None) -> tuple[str, str, dict]:
@@ -103,12 +112,16 @@ def item(state: dict, entry: dict, device: dict, area: str, exposed: bool) -> di
         return None
     if entry.get("hidden_by") or entry.get("disabled_by"):
         return None
+    # Пустые ИК-пульты Яндекса (supported_features == 0) уже разложены на отдельные button.* — не дублируем
+    if domain == "remote" and int(attrs.get("supported_features") or 0) == 0:
+        return None
     value = state.get("state")
     press = domain in ("button", "scene", "script")  # у них состояние — время последнего нажатия или «unknown»
     available = value not in (("unavailable", None) if press else ("unavailable", "unknown", None))
     out = {
         "entity_id": entity_id, "domain": domain, "kind": kind,
-        "name": attrs.get("friendly_name") or entry.get("name") or entry.get("original_name") or entity_id,
+        # название от владельца HA и так кладёт в friendly_name, но состояние перепишет чуть позже, чем реестр
+        "name": entry.get("name") or attrs.get("friendly_name") or entry.get("original_name") or entity_id,
         "device": device.get("name_by_user") or device.get("name") or "",
         "area": area, "control": control, "available": available, "exposed": exposed,
         # настройки и диагностика устройства (десяток тумблеров аэрогриля) — под отдельной галочкой
@@ -117,7 +130,8 @@ def item(state: dict, entry: dict, device: dict, area: str, exposed: bool) -> di
         "on": (value in ON_STATES) if control and available and not press else None,
         "entry_id": entry.get("config_entry_id") or "",
         "area_id": entry.get("area_id") or device.get("area_id") or "",
-        "aliases": sorted(str(a) for a in entry.get("aliases") or []),  # как ещё называть устройство голосом
+        # как ещё называть устройство голосом; None в списке HA — место самого названия, это не имя
+        "aliases": sorted(str(a) for a in entry.get("aliases") or [] if a),
         "renamed": bool(entry.get("name")),  # имя задано владельцем, а не производителем
         "speaks": domain == "media_player" and entry.get("platform") in SPEAKERS,  # умеет произнести текст
         "unit": attrs.get("unit_of_measurement") or "",
@@ -132,6 +146,11 @@ def item(state: dict, entry: dict, device: dict, area: str, exposed: bool) -> di
         out["temperature"], out["current"] = attrs.get("temperature"), attrs.get("current_temperature")
     if domain == "cover" and attrs.get("current_position") is not None:
         out["position"] = attrs["current_position"]
+    if domain == "remote":
+        out["tv"] = True
+        act = tv.app_title(str(attrs.get("current_activity") or ""))
+        if act:
+            out["activity"] = act
     return out
 
 
@@ -146,6 +165,7 @@ class Panel:
         # по нему событие об изменении состояния превращается в строку вкладки без нового опроса реестров
         self._index: dict[str, tuple[dict, dict, str, bool]] = {}
         self.live_ok = False  # подписка на изменения сейчас установлена
+        self._inflight: asyncio.Task | None = None  # общий запрос снимка, если несколько окон спросили сразу
 
     def _socket(self):
         if not self.enabled:
@@ -161,21 +181,23 @@ class Panel:
             raise PanelError("Home Assistant не принял токен")
 
     async def _ws(self, *commands: dict) -> list:
-        """Одно соединение: вход по токену, команды по очереди, результаты в том же порядке."""
+        """Одно соединение: вход по токену, команды пачкой без ожидания по одной, ответы в том же порядке."""
+        if not commands:
+            return []
         try:
             async with self._socket() as ws:
                 await self._login(ws)
-                out = []
                 for i, command in enumerate(commands, 1):
                     await ws.send(json.dumps({"id": i, **command}))
-                    while True:
-                        reply = json.loads(await ws.recv())
-                        if reply.get("id") == i and reply.get("type") == "result":
-                            break
-                    if not reply.get("success"):
-                        raise PanelError((reply.get("error") or {}).get("message") or "Home Assistant отказал")
-                    out.append(reply.get("result"))
-                return out
+                results: dict[int, object] = {}
+                while len(results) < len(commands):
+                    reply = json.loads(await ws.recv())
+                    rid = reply.get("id")
+                    if reply.get("type") == "result" and isinstance(rid, int) and 1 <= rid <= len(commands):
+                        if not reply.get("success"):
+                            raise PanelError((reply.get("error") or {}).get("message") or "Home Assistant отказал")
+                        results[rid] = reply.get("result")
+                return [results[i] for i in range(1, len(commands) + 1)]
         except (OSError, TimeoutError, websockets.WebSocketException, ValueError) as e:
             raise PanelError(f"Home Assistant недоступен: {e}") from e
 
@@ -190,12 +212,23 @@ class Panel:
 
     async def overview(self) -> dict:
         """Устройства по комнатам, подключённые службы производителей и то, что найдено, но не добавлено."""
+        if self._inflight is None or self._inflight.done():
+            self._inflight = asyncio.get_running_loop().create_task(self._fetch_overview())
+        try:
+            return await asyncio.shield(self._inflight)
+        finally:
+            if self._inflight and self._inflight.done():
+                self._inflight = None
+
+    async def _fetch_overview(self) -> dict:
         areas, devices, entities, exposed, flows = await self._ws(
             {"type": "config/area_registry/list"}, {"type": "config/device_registry/list"},
             {"type": "config/entity_registry/list"}, {"type": "homeassistant/expose_entity/list"},
             {"type": "config_entries/flow/progress"})
-        states = await self._rest("GET", "/api/states")
-        entries = await self._rest("GET", "/api/config/config_entries/entry")
+        states, entries = await asyncio.gather(
+            self._rest("GET", "/api/states"),
+            self._rest("GET", "/api/config/config_entries/entry"),
+        )
         area_name = {a["area_id"]: a["name"] for a in areas}
         device_by = {d["id"]: d for d in devices}
         entry_by = {e["entity_id"]: e for e in entities}
@@ -251,6 +284,43 @@ class Panel:
         self.changed()
         return {"ok": True, "exposed": bool(exposed)}
 
+    def _clash(self, entity_id: str, change: dict, moved: bool, target: str | None) -> None:
+        """Отказ, если новое имя уже носит другое устройство ассистента в той же комнате.
+
+        В разных комнатах одинаковые имена — норма («свет» на кухне и в спальне): голос различает их по
+        комнате. В одной комнате «Клод, включи торшер» с двумя торшерами не понять. moved — переносим в
+        только что созданную комнату: там никого нет. Сравниваем только с открытыми ассистенту устройствами.
+        """
+        if moved:
+            return
+        entry, device = self._index[entity_id][:2]
+        here = entry.get("area_id") or device.get("area_id") or None
+        area = target if target is not None else change["area_id"] if "area_id" in change else here
+
+        def title(e: dict, d: dict) -> str:
+            return e.get("name") or e.get("original_name") or d.get("name_by_user") or d.get("name") or ""
+
+        old = {same(a) for a in entry.get("aliases") or [] if a}
+        final_title = (change["name"] if "name" in change else entry.get("name")) or title({**entry, "name": None}, device)
+        final_aliases = [a for a in change.get("aliases", entry.get("aliases") or []) if a]
+        if area != here:  # переезд: в новой комнате важны все имена устройства
+            fresh = [final_title, *final_aliases]
+        else:
+            fresh = [change["name"]] if change.get("name") else []
+            fresh += [a for a in change.get("aliases", []) if a and same(a) not in old]
+        wanted = {same(n): n for n in fresh if n}
+        if not wanted:
+            return
+        for other, (e, d, _, exposed) in self._index.items():
+            if other == entity_id or not exposed or (e.get("area_id") or d.get("area_id") or None) != area:
+                continue
+            theirs = title(e, d)
+            for n in [theirs, *(a for a in e.get("aliases") or [] if a)]:
+                if same(n) in wanted:
+                    where = "в этой комнате" if area else "среди устройств без комнаты"
+                    raise PanelError(f"«{wanted[same(n)]}» — так уже зовут «{theirs}» {where}: голос не поймёт, "
+                                     "какое из них включать. Выберите другое имя или другую комнату")
+
     async def update(self, entity_id: str, name: str | None = None, area_id: str | None = None,
                      new_area: str | None = None, aliases: list | None = None) -> dict:
         """Переименовать устройство, перенести в комнату (или в новую), задать имена для голоса.
@@ -262,23 +332,41 @@ class Panel:
             await self.overview()
         if entity_id not in self._index:
             raise PanelError(f"нет такого устройства на вкладке: {entity_id}")
+        entry = self._index[entity_id][0]
+        # Всё проверяется до первой записи в Home Assistant: иначе отказ по именам оставил бы пустую новую комнату.
         change: dict = {}
         if name is not None:
             change["name"] = clean(name, 80, "название") or None
-        if new_area is not None and clean(new_area, 40, "комната"):
-            (made,) = await self._ws({"type": "config/area_registry/create", "name": clean(new_area, 40, "комната")})
-            change["area_id"] = made["area_id"]
-        elif area_id is not None:
+        room = clean(new_area, 40, "комната") if new_area is not None else ""
+        if not room and area_id is not None:
             if area_id and not all(c.isalnum() or c == "_" for c in area_id):
                 raise PanelError("неверный идентификатор комнаты")
             change["area_id"] = area_id or None
         if aliases is not None:
             if not isinstance(aliases, list) or len(aliases) > 10:
                 raise PanelError("имён для голоса — не больше десяти")
-            names = [clean(a, 60, "имя для голоса") for a in aliases]
-            change["aliases"] = sorted({n for n in names if n})
-        if not change:
+            # «Лампа» и «лампа» для голоса одно и то же, а имя, совпадающее с названием, ничего не добавляет.
+            # Сравниваем только с названием от владельца: без него HA склеивает имя из устройства и сущности.
+            title = (change["name"] if "name" in change else entry.get("name")) or ""
+            seen, kept = {same(title)} if title else set(), []
+            for a in aliases:
+                n = clean(a, 60, "имя для голоса")
+                if n and same(n) not in seen:
+                    seen.add(same(n))
+                    kept.append(n)
+            keep_name = None in (entry.get("aliases") or [])  # место названия в списке HA не теряем
+            change["aliases"] = [None] * keep_name + sorted(kept)
+        if not change and not room:
             raise PanelError("нечего менять")
+        found = None
+        if room:  # «новая» комната с именем уже существующей — это она и есть: HA второй такой не создаст
+            (areas,) = await self._ws({"type": "config/area_registry/list"})
+            found = next((a for a in areas or [] if same(a.get("name") or "") == same(room)), None)
+        self._clash(entity_id, change, moved=bool(room) and found is None, target=found["area_id"] if found else None)
+        if room:
+            if found is None:
+                (found,) = await self._ws({"type": "config/area_registry/create", "name": room})
+            change["area_id"] = found["area_id"]
         await self._ws({"type": "config/entity_registry/update", "entity_id": entity_id, **change})
         self.changed()
         await self.overview()  # индекс: живые события пойдут уже с новым именем и комнатой
@@ -349,6 +437,39 @@ class Panel:
         await self._rest("POST", "/api/services/media_player/play_media",
                          json={"entity_id": entity_id, "media_content_type": "text", "media_content_id": phrase})
         return {"ok": True}
+
+    async def remote_key(self, entity_id: str, command: str, repeats: int = 1) -> dict:
+        """Нажать кнопку пульта Android TV (`remote.send_command`)."""
+        if not entity_id.startswith("remote."):
+            raise PanelError("пульт доступен только для устройств remote.*")
+        cmd = tv.KEYS.get(command) or (command if command in tv.REMOTE_COMMANDS else "")
+        if not cmd:
+            raise PanelError(f"неизвестная кнопка пульта: {command}")
+        n = int(number(repeats, 1, 15, "повторы"))
+        payload: dict = {"entity_id": entity_id, "command": cmd}
+        if n > 1:
+            payload["num_repeats"] = n
+            payload["delay_secs"] = 0.15
+        await self._rest("POST", "/api/services/remote/send_command", json=payload)
+        return {"ok": True, "command": cmd}
+
+    async def remote_app(self, entity_id: str, app: str) -> dict:
+        """Открыть приложение, ссылку или запрос YouTube на телевизоре (`remote.turn_on` с `activity`)."""
+        if not entity_id.startswith("remote."):
+            raise PanelError("запуск приложений доступен только для устройств remote.*")
+        raw = clean(app, 300, "приложение или запрос")
+        if not raw:
+            raise PanelError("укажите приложение или видео для запуска")
+        resolved = tv.resolve_app(raw)
+        if resolved:
+            title, activity = resolved
+        else:
+            try:
+                activity, title = await tv.search_youtube_url(raw)
+            except tv.TVError as e:
+                raise PanelError(str(e)) from e
+        await self._rest("POST", "/api/services/remote/turn_on", json={"entity_id": entity_id, "activity": activity})
+        return {"ok": True, "title": title, "activity": activity}
 
     def allowed(self, entity_id: str) -> bool:
         """Открыто ли устройство ассистенту: этим же списком ограничен «простой» профиль."""
@@ -446,3 +567,8 @@ def simple_view(overview: dict) -> dict:
     items = [i for i in overview["items"] if i["control"] and i["exposed"] and not i["secondary"]]
     return {"url": "", "areas": sorted({i["area"] for i in items if i["area"]}), "rooms": [], "items": items,
             "integrations": [], "discovered": []}
+
+
+def resident_view(overview: dict) -> dict:
+    """Дом для жильца: все устройства и комнаты, но без учётных записей служб, найденного в сети и адреса HA."""
+    return {**overview, "url": "", "rooms": [], "integrations": [], "discovered": []}

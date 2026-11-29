@@ -3,8 +3,9 @@ import json
 from pathlib import Path
 from types import SimpleNamespace as NS
 
-import numpy as np
 import pytest
+
+np = pytest.importorskip("numpy")
 from fastapi import FastAPI, WebSocket
 from fastapi.testclient import TestClient
 
@@ -17,7 +18,7 @@ from jarvis.schedule import Scheduler
 from jarvis.store import Store
 from jarvis.voice import SentenceSplitter, VoiceService, VoiceSession
 from jarvis.wake import WakeWords, close, norm, parse
-from jarvis.voice_client import (FRAME, IDLE, LISTENING, WAITING, Config, Conversation, RingSound, level_stats,
+from jarvis.voice_client import (FRAME, FRAME_MS, IDLE, LISTENING, WAITING, Config, Conversation, RingSound, level_stats,
                                  load_sound, mic_verdict, voice_ratio)
 
 
@@ -31,6 +32,17 @@ def test_splitter_streams_sentences():
     assert out == ["Привет!", "Как дела?", "Всё хорошо."]
     assert sp.flush() == ["Хвост без точки"]
     assert sp.flush() == []
+
+
+def test_first_phrase_is_cut_at_a_comma_so_sound_starts_sooner():
+    sp = SentenceSplitter()
+    out = []
+    for chunk in ["Да, ", "завтра в Алматы ", "около двух градусов, ясно, ", "ветер слабый. Потом", " холоднее, ", "чем сейчас."]:
+        out += sp.feed(chunk)
+    out += sp.flush()
+    # «Да,» — слишком коротко для отдельной фразы; дальше режем только по точкам
+    assert out == ["Да, завтра в Алматы около двух градусов,", "ясно, ветер слабый.", "Потом холоднее, чем сейчас."]
+    assert SentenceSplitter(first_comma=0).feed("Завтра в Алматы около двух градусов, ясно ") == []
 
 
 def test_splitter_long_phrase_cut():
@@ -264,7 +276,7 @@ def read_turn(ws):
 def test_ws_text_turn():
     router = FakeRouter()
     with TestClient(ws_app(router)).websocket_connect("/ws") as ws:
-        assert ws.receive_json() == {"type": "hello", "tts": True, "stt": True, "sample_rate": 16000, "wake": []}
+        assert ws.receive_json() == {"type": "hello", "tts": True, "stt": True, "sample_rate": 16000, "wake": [], "barge": True}
         ws.send_json({"type": "text", "text": "привет"})
         ev = read_turn(ws)
     assert ev[0] == {"type": "start", "turn": 1}
@@ -415,6 +427,9 @@ def test_wake_words_find_the_command_around_the_name():
     assert w.match("Этот сервис включи завтра") is None and w.match("Угу.") is None
     # имя в середине чужой длинной фразы — не обращение
     assert w.match("А вчера в том фильме Джарвис сказал Тони, что костюм готов") is None
+    # имя в конце — только у короткой команды, а не у длинной чужой фразы
+    assert w.match("Включи кондиционер на двадцать два градуса, Джарвис") == "Включи кондиционер на двадцать два градуса"
+    assert w.match("и вот тогда он повернулся к экрану и сказал ну что Джарвис") is None
     assert close("дом", "дом") and not close("том", "дом")   # короткие слова — только точно
 
 
@@ -471,6 +486,28 @@ def test_ws_passive_phrase_is_answered_only_when_addressed():
         ws.send_bytes(b"\0\0" * 1600)
         assert [e["type"] for e in read_turn(ws)] == ["start", "done"]
     assert router.seen == ["включи свет."]
+
+
+def test_ws_barge_is_recognized_without_cancelling_the_answer():
+    """Фраза, записанная во время ответа: ядро её только распознаёт, отменяет ответ клиент — по обращению."""
+    speech, router = LocalHeard("первая фраза Джарвис хватит"), FakeRouter(delay=0.2)
+    with wake_app(speech, router).websocket_connect("/ws") as ws:
+        assert ws.receive_json()["barge"] is True
+        ws.send_json({"type": "text", "text": "привет"})
+        assert ws.receive_json() == {"type": "start", "turn": 1}
+        assert ws.receive_json()["type"] == "text"           # ответ уже звучит
+        ws.send_json({"type": "barge", "turn": 1})
+        ws.send_bytes(b"\0\0" * 1600)
+        ev = read_turn(ws)
+        barge = [e for e in ev if isinstance(e, dict) and e["type"] == "barge"]
+        assert barge == [{"type": "barge", "turn": 1, "text": "первая фраза Джарвис хватит", "command": "хватит",
+                          "stop": True}]
+        assert ev[-1] == {"type": "done", "turn": 1}          # сам ответ ядро не отменило
+        speech.heard = "первая фраза вторая"                  # только эхо ответа
+        ws.send_json({"type": "barge", "turn": 1})
+        ws.send_bytes(b"\0\0" * 1600)
+        assert ws.receive_json() == {"type": "barge", "turn": 1, "ignored": True, "text": "первая фраза вторая"}
+    assert router.seen == ["привет"]                          # перебивание — не новый вопрос модели
 
 
 def test_ws_cloud_speech_does_not_listen_for_the_name():
@@ -605,6 +642,22 @@ async def test_client_followup_then_idle(conv):
     assert c.state == LISTENING                  # слушаем продолжение без wake word
     await feed(c, det, "....")
     assert c.state == IDLE
+
+
+async def test_client_waits_for_the_echo_of_its_reply_before_listening_on(conv):
+    c, det, player, sent = conv
+    await feed(c, det, "wsss...")
+    await c.on_message(json.dumps({"type": "audio", "turn": 1, "bytes": 2}))
+    await c.on_message(b"ab")
+    await c.on_message(json.dumps({"type": "done", "turn": 1}))
+    await feed(c, det, "..")
+    assert c.state == WAITING                    # ответ ещё звучит
+    player.buf.clear()                           # доиграл
+    frames = c.cfg.reply_tail_ms // FRAME_MS
+    await feed(c, det, "." * (frames - 1))
+    assert c.state == WAITING and not c.heard    # хвост ответа в комнате — не продолжение
+    await feed(c, det, ".")
+    assert c.state == LISTENING
 
 
 async def test_client_does_not_listen_on_when_core_says_music_will_play(conv):
@@ -939,3 +992,194 @@ def test_client_reconnects_until_token_rejected():
     # паузы растут, а после удачного подключения отсчёт начинается заново
     assert pauses == [RETRY_S[0], RETRY_S[1], RETRY_S[0], RETRY_S[1], RETRY_S[2]]
     assert "отказано" in log[0] and len(log) == 5 and not script
+
+
+# --- события для окна персонажа -------------------------------------------------------------------
+
+def watched_app(router, speech=None, wake=None):
+    app = FastAPI()
+    svc = VoiceService(router, speech or FakeSpeech(), wake=wake)
+    seen: list[dict] = []
+    svc.watch = seen.append
+
+    @app.websocket("/ws")
+    async def ep(ws: WebSocket):
+        await ws.accept()
+        await VoiceSession(ws, svc).run()
+
+    return app, svc, seen
+
+
+def test_character_sees_thinking_speaking_and_idle_for_a_text_turn():
+    app, _, seen = watched_app(FakeRouter())
+    with TestClient(app).websocket_connect("/ws") as ws:
+        ws.receive_json()
+        ws.send_json({"type": "text", "text": "который час"})
+        read_turn(ws)
+    states = [e["state"] for e in seen]
+    assert states == ["thinking", "speaking", "speaking", "idle"]
+    assert seen[0] == {"type": "voice", "state": "thinking", "user": "который час"}
+    assert [e["text"] for e in seen if e["state"] == "speaking"] == ["Первая фраза.", "Вторая"]
+    assert seen[-1]["after"] >= 0          # сколько ещё доигрывать звук — столько персонаж «говорит»
+
+
+def test_character_counts_listening_microphones():
+    app, svc, seen = watched_app(FakeRouter())
+    with TestClient(app).websocket_connect("/ws") as ws:
+        ws.receive_json()
+        ws.send_json({"type": "subscribe"})
+        ws.send_json({"type": "ping"})
+        ws.receive_json()
+        assert seen[-1] == {"type": "voice", "state": "mics", "mics": 1}
+    assert seen[-1] == {"type": "voice", "state": "mics", "mics": 0} and not svc.sessions
+
+
+def test_character_listens_after_its_name_and_stays_quiet_on_other_speech():
+    from jarvis.wake import WakeWords
+
+    class Heard(FakeSpeech):
+        local = True
+
+        def __init__(self):
+            super().__init__()
+            self.phrases = ["просто разговор", "джарвис"]
+
+        async def recognize(self, audio, fmt="oggopus", sample_rate=None, hint=""):
+            return self.phrases.pop(0)
+
+    app, _, seen = watched_app(FakeRouter(), speech=Heard(), wake=WakeWords(["джарвис"]))
+    with TestClient(app).websocket_connect("/ws") as ws:
+        ws.receive_json()
+        for _ in range(2):
+            ws.send_json({"type": "passive"})
+            ws.send_bytes(b"\0\0" * 800)
+            read_turn(ws)
+    assert [e["state"] for e in seen] == ["listening"]   # чужая речь персонажа не дёргает
+
+
+def test_a_broken_watcher_does_not_break_the_conversation():
+    app, svc, _ = watched_app(FakeRouter())
+
+    def boom(event):
+        raise RuntimeError("окно упало")
+
+    svc.watch = boom
+    with TestClient(app).websocket_connect("/ws") as ws:
+        ws.receive_json()
+        ws.send_json({"type": "text", "text": "привет"})
+        events = read_turn(ws)
+    assert any(isinstance(e, dict) and e.get("type") == "text" for e in events)
+
+
+def test_only_one_voice_client_listens(tmp_path):
+    """Найдено 20.11.2026: служба и клиент в терминале слушали один микрофон, и каждую фразу ядро получало дважды."""
+    import subprocess
+    import sys
+
+    from jarvis.voice_client import single_instance
+
+    path = str(tmp_path / "voice.lock")
+    first, _ = single_instance(path)
+    assert first is not None
+    second, other = single_instance(path)
+    assert second is None and other == str(__import__("os").getpid())
+    code = ("import sys; from jarvis.voice_client import single_instance; "
+            f"lock, other = single_instance({path!r}); sys.exit(0 if lock is None and other else 1)")
+    assert subprocess.run([sys.executable, "-c", code], cwd=str(tmp_path.parent), env={**__import__("os").environ,
+                          "PYTHONPATH": str(__import__("pathlib").Path(__file__).resolve().parent.parent)}).returncode == 0
+    first.close()
+    again, _ = single_instance(path)
+    assert again is not None   # первый вышел — блокировка снята сама
+    again.close()
+
+
+def test_output_goes_to_the_journal_line_by_line(tmp_path):
+    """Под systemd stdout — не терминал: без построчного сброса журнал службы пустой."""
+    import io
+
+    from jarvis.voice_client import line_buffered
+    raw = io.BytesIO()
+    out = io.TextIOWrapper(raw, encoding="utf-8")
+    line_buffered(out, object())                 # объект без reconfigure пропускается
+    print("строка", file=out)
+    assert raw.getvalue() == "строка\n".encode()
+
+
+def test_barge_finds_the_name_inside_the_echo_of_the_reply():
+    from jarvis.wake import is_stop
+    w = WakeWords(["клод", "джарвис"])
+    said = "Завтра в Алматы около двух градусов, ясно. Ветер слабый."
+    assert w.barge("около двух градусов ясно Клод хватит", said) == "хватит"
+    assert w.barge("ветер слабый Джарвис, а послезавтра?", said) == "а послезавтра?"
+    assert w.barge("градусов ясно Клод", said) == ""                 # только позвали
+    assert w.barge("около двух градусов ясно ветер слабый", said) is None
+    # имя прозвучало в самом ответе — его эхо за обращение не принимаем
+    assert w.barge("меня зовут Клод", "Меня зовут Клод.") is None
+    assert is_stop("хватит") and is_stop("Стоп, завтра будет снег") and not is_stop("а послезавтра?")
+    assert not is_stop("")
+
+
+async def test_client_barges_in_by_name_while_the_reply_sounds():
+    """Пока звучит ответ, речь в комнате уходит ядру на проверку; по «Клод, хватит» ответ смолкает."""
+    det, player, sent = Script(), FakePlayer(), []
+
+    async def send(x):
+        sent.append(x)
+
+    c = Conversation(det, det, player, send, Config(phrase_wake=True, barge_phrase=True), log=lambda *a: None)
+    await c.send_text("расскажи про погоду")
+    await c.on_message(json.dumps({"type": "audio", "turn": 1, "bytes": 2}))
+    await c.on_message(b"ab")
+    sent.clear()
+    quiet = -(-c.cfg.phrase_end_silence_ms // FRAME_MS)          # кадров тишины до конца фразы
+    await feed(c, det, "sss" + "s" * 5 + "." * quiet)           # заговорили поверх ответа и замолчали
+    assert json.loads(sent[0]) == {"type": "barge", "turn": 1} and isinstance(sent[1], bytes)
+    assert len(sent[1]) == FRAME * 2 * (3 + 5 + quiet)
+    assert c.state == WAITING and player.buf                     # ответ звучит дальше, пока ядро не ответит
+    await c.on_message(json.dumps({"type": "barge", "turn": 1, "ignored": True, "text": "про погоду"}))
+    assert c.state == WAITING and player.buf                     # это было эхо
+    await c.on_message(json.dumps({"type": "barge", "turn": 1, "text": "Клод хватит", "command": "хватит",
+                                   "stop": True}))
+    assert not player.buf and c.state == IDLE and {"type": "cancel"} in [json.loads(x) for x in sent[2:]]
+    # вопрос вместо «хватит» — новый ход
+    await c.send_text("ещё")
+    await c.on_message(json.dumps({"type": "audio", "turn": 2, "bytes": 2}))
+    await c.on_message(b"ab")
+    await c.on_message(json.dumps({"type": "barge", "turn": 2, "text": "Клод а завтра", "command": "а завтра",
+                                   "stop": False}))
+    assert json.loads(sent[-1]) == {"type": "text", "text": "а завтра"} and c.turn == 3 and c.state == WAITING
+    # без ответа на экране (ничего не звучит) речь ядру не уходит
+    sent.clear()
+    player.buf.clear()
+    await feed(c, det, "sssss.........")
+    assert not any(isinstance(x, str) and '"barge"' in x for x in sent)
+
+
+async def test_long_speech_over_the_reply_is_cut_with_overlap():
+    det, player, sent = Script(), FakePlayer(), []
+
+    async def send(x):
+        sent.append(x)
+
+    cfg = Config(phrase_wake=True, barge_phrase=True, barge_max_ms=FRAME_MS * 30)
+    c = Conversation(det, det, player, send, cfg, log=lambda *a: None)
+    await c.send_text("привет")
+    await c.on_message(json.dumps({"type": "audio", "turn": 1, "bytes": 2}))
+    await c.on_message(b"ab")
+    sent.clear()
+    await feed(c, det, "s" * 50)
+    chunks = [x for x in sent if isinstance(x, bytes)]
+    # кадры 1–30, затем каждые 10 новых — кусок из 20 кадров нахлёста и этих 10
+    assert [len(x) // (FRAME * 2) for x in chunks] == [30, 30, 30]
+    assert all(a[-FRAME * 2 * 20:] == b[:FRAME * 2 * 20] for a, b in zip(chunks, chunks[1:]))
+
+
+def test_time_to_first_sound_is_logged(caplog):
+    import logging
+    caplog.set_level(logging.INFO, logger="jarvis.voice")
+    with TestClient(ws_app(FakeRouter())).websocket_connect("/ws") as ws:
+        ws.receive_json()
+        ws.send_bytes(b"\0\0" * 1600)
+        read_turn(ws)
+    line, = [r.getMessage() for r in caplog.records if "первый звук" in r.getMessage()]
+    assert line.startswith("ход 1: первый звук через ") and "распознавание" in line

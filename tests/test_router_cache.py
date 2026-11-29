@@ -133,6 +133,16 @@ def test_price_counts_cache_reads_cheap_and_cache_writes_dear():
     assert pricing.cost("claude-haiku-5-5", {}) is None and pricing.cost("nope", {"input_tokens": 1}) is None
 
 
+def test_tokens_read_from_object_and_from_sdk_dict():
+    want = {"input_tokens": 10, "output_tokens": 20, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 5}
+    sdk = {"input_tokens": 10, "output_tokens": 20, "cache_read_input_tokens": None,
+           "cache_creation_input_tokens": 5, "service_tier": "standard"}   # так usage отдаёт Agent SDK
+    assert pricing.tokens(sdk) == want
+    assert pricing.tokens(NS(**{k: v for k, v in sdk.items() if k != "service_tier"})) == want
+    assert pricing.tokens({}) == pricing.tokens(None) == dict.fromkeys(pricing.FIELDS, 0)
+    assert pricing.add({"input_tokens": 1}, sdk)["input_tokens"] == 11
+
+
 def test_journal_is_merged_into_the_database_file_and_indexed(tmp_path):
     store = Store(tmp_path / "j.db")
     assert store.db.execute("PRAGMA wal_autocheckpoint").fetchone()[0] == 100
@@ -203,3 +213,74 @@ async def test_prewarm_failure_is_quiet(made):
         raise anthropic.APIConnectionError(request=None)
     r._client = NS(messages=NS(create=boom))
     assert await r.prewarm() is False
+
+
+def test_own_client_has_a_short_timeout(tmp_path, monkeypatch):
+    """Подвисший запрос не держит голос десять минут: тайм-аут 20 с и один повтор."""
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test")
+    s = replace(Settings(), vault=(tmp_path / "vault").resolve(), hass_url="", hass_token="", notion_token="",
+                open_roots=(), pc_control=False)
+    r = VoiceRouter(s, Brain(), Store(tmp_path / "j.db"), Notifier())
+    assert r.client.timeout == 20.0 and r.client.max_retries == 1
+
+
+async def test_busy_agent_queues_the_task_and_speaks_the_result_when_ready(made):
+    """Агент занят прошлым — новое поручение встаёт следом, а результат звучит, когда готов (и уходит сообщением)."""
+    import asyncio
+    r, _, store = made()
+    said, sent = [], []
+
+    class Busy(Brain):
+        def busy(self, user):
+            return True
+
+        async def ask(self, user, text, channel="api"):
+            await asyncio.sleep(0.01)
+            return Reply("рецепт борща готов")
+
+    async def announce(text):
+        said.append(text)
+        return True
+
+    async def send(text, **kw):
+        sent.append(text)
+
+    r.brain, r.announce = Busy(), announce
+    r.notifier.send = send
+    out = "".join([x async for x in r._delegate("owner", "найди рецепт", "voice")])
+    assert out == " Сейчас доделываю прошлое поручение, это возьму следом. Скажу, когда будет готово."
+    for _ in range(50):
+        if sent:
+            break
+        await asyncio.sleep(0.01)
+    assert said == ["Готово. рецепт борща готов"] and sent and sent[0].endswith("рецепт борща готов")
+
+
+async def test_slow_agent_from_chat_is_not_spoken(made):
+    """Долгая задача из Telegram или чата не звучит в комнате — только сообщением."""
+    import asyncio
+    r, _, _ = made()
+    r.s = replace(r.s, voice_agent_timeout=0.01)
+    said, sent = [], []
+
+    class Slow(Brain):
+        async def ask(self, user, text, channel="api"):
+            await asyncio.sleep(0.05)
+            return Reply("ответ")
+
+    async def announce(text):
+        said.append(text)
+        return True
+
+    async def send(text, **kw):
+        sent.append(text)
+
+    r.brain, r.announce = Slow(), announce
+    r.notifier.send = send
+    out = "".join([x async for x in r._delegate("owner", "долгое", "telegram")])
+    assert "Это займёт больше времени" in out and "Скажу" not in out
+    for _ in range(50):
+        if sent:
+            break
+        await asyncio.sleep(0.01)
+    assert sent and said == []

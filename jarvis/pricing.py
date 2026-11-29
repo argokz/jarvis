@@ -6,6 +6,10 @@
 """
 from __future__ import annotations
 
+import time
+from collections.abc import Mapping
+from datetime import datetime
+
 PRICES: dict[str, tuple[float, float]] = {
     "claude-haiku-5-5": (0.10, 0.50),
     "claude-haiku-4-5": (1.00, 5.00),
@@ -21,9 +25,13 @@ FIELDS = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_cre
 
 
 def tokens(usage) -> dict[str, int]:
-    """Счётчики из ответа API; у подменного клиента в тестах их может не быть вовсе."""
-    out = {name: int(getattr(usage, name, 0) or 0) for name in FIELDS}
-    hour = int(getattr(getattr(usage, "cache_creation", None), "ephemeral_1h_input_tokens", 0) or 0)
+    """Счётчики из ответа API (объект) или из Agent SDK (словарь); в тестах их может не быть вовсе."""
+    if isinstance(usage, Mapping):
+        out = {name: int(usage.get(name) or 0) for name in FIELDS}
+        hour = int((usage.get("cache_creation") or {}).get("ephemeral_1h_input_tokens") or 0)
+    else:
+        out = {name: int(getattr(usage, name, 0) or 0) for name in FIELDS}
+        hour = int(getattr(getattr(usage, "cache_creation", None), "ephemeral_1h_input_tokens", 0) or 0)
     if hour:  # часть cache_creation_input_tokens, записанная на час
         out["cache_creation_1h_tokens"] = hour
     return out
@@ -45,3 +53,19 @@ def cost(model: str, used: dict[str, int]) -> float | None:
              + used.get("cache_creation_1h_tokens", 0) * price_in * (CACHE_WRITE_1H - CACHE_WRITE)
              + used.get("output_tokens", 0) * price_out)
     return round(spent / 1_000_000, 6)
+
+
+def midnight(now: float) -> float:
+    return datetime.fromtimestamp(now).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+
+
+def over_daily(store, cap: float, now: float | None = None) -> str | None:
+    """Текст отказа, если дневной потолок расходов исчерпан; None — можно работать."""
+    if not cap or cap <= 0:
+        return None
+    spent, _ = store.spent(midnight(time.time() if now is None else now))
+    if spent < cap:
+        return None
+    return (f"Дневной потолок расходов исчерпан: сегодня потрачено ${spent:.2f} из ${cap:g}. Завтра всё заработает "
+            "само; поднять потолок можно в «Настройки» → «Настройки ядра» → «Потолок расходов в день».")
+

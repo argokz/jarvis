@@ -26,7 +26,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from claude_agent_sdk import AssistantMessage, ClaudeAgentOptions, HookMatcher, ResultMessage, TextBlock, query
+from claude_agent_sdk import (AssistantMessage, ClaudeAgentOptions, HookMatcher, ResultError, ResultMessage, TextBlock,
+                              query)
 
 PREFIX = "mcp__browser__"
 CLI = Path("node_modules") / "@playwright" / "mcp" / "cli.js"
@@ -340,6 +341,10 @@ class Browser:
                         last = chunk or last
                     elif isinstance(msg, ResultMessage):
                         result = msg
+            except ResultError as e:
+                # CLI сперва отдаёт итог с ошибкой (потолок шагов или денег), потом падает — итог важнее
+                if result is None:
+                    raise BrowserError(f"браузер не запустился или оборвался: {e}") from e
             except Exception as e:
                 raise BrowserError(f"браузер не запустился или оборвался: {e}") from e
             if result is None:

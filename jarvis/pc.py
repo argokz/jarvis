@@ -32,6 +32,7 @@ MEDIA_APPS = re.compile(r"firefox|librewolf|chrom|brave|yandex|vivaldi|opera|edg
                         r"smplayer|haruna|deadbeef|cmus|mpd", re.I)
 MEDIA_ACTIONS = {"play": "Play", "pause": "Pause", "toggle": "PlayPause", "next": "Next", "previous": "Previous",
                  "stop": "Stop"}
+SEEK_ACTIONS = ("seek", "restart")
 STATUS = {"Playing": "играет", "Paused": "на паузе", "Stopped": "остановлен"}
 
 # Описания для обеих моделей: быстрый роутер получает их как есть, агент — через свой MCP-сервер.
@@ -54,11 +55,14 @@ VOLUME_TOOL = {
 MEDIA_TOOL = {
     "name": "pc_media",
     "description": "Воспроизведение на компьютере: музыка, которую включил ассистент, браузер или плеер. "
-                   "action: status — что играет, pause, play — продолжить, toggle, next — следующий трек, "
-                   "previous — предыдущий, stop — выключить совсем.",
+                   "action: status — что играет, pause, play — продолжить, toggle, next — следующий трек "
+                   "(«дальше», «следующая»), previous — предыдущий, stop — выключить совсем, restart — этот же "
+                   "трек сначала («повтори»), seek — перемотать на seconds секунд: вперёд больше нуля, "
+                   "назад («назад на 10», «отмотай») меньше нуля; «перемотай на 30 секунд» — вперёд.",
     "input_schema": {
         "type": "object",
-        "properties": {"action": {"type": "string", "enum": ["status", *MEDIA_ACTIONS]}},
+        "properties": {"action": {"type": "string", "enum": ["status", *MEDIA_ACTIONS, *SEEK_ACTIONS]},
+                       "seconds": {"type": "integer", "minimum": -3600, "maximum": 3600}},
         "required": ["action"],
     },
 }
@@ -136,7 +140,7 @@ class PC:
         if name == "pc_volume":
             return await self.volume(str(args.get("action", "")), args.get("value"), str(args.get("target") or "media"))
         if name == "pc_media":
-            return await self.media(str(args.get("action", "")))
+            return await self.media(str(args.get("action", "")), args.get("seconds"))
         if name == "pc_open_url":
             return self.open_url(str(args.get("url", "")))
         if name == "pc_youtube":
@@ -297,12 +301,19 @@ class PC:
     def _describe(p: dict) -> str:
         return f"{p['app']}: {STATUS.get(p['status'], p['status'] or 'неизвестно')}" + (f", {p['track']}" if p["track"] else "")
 
-    async def media(self, action: str) -> str:
-        if action != "status" and action not in MEDIA_ACTIONS:
-            raise PCError(f"action должен быть одним из: status, {', '.join(MEDIA_ACTIONS)}")
+    async def media(self, action: str, seconds=None) -> str:
+        if action != "status" and action not in MEDIA_ACTIONS and action not in SEEK_ACTIONS:
+            raise PCError(f"action должен быть одним из: status, {', '.join([*MEDIA_ACTIONS, *SEEK_ACTIONS])}")
+        if action == "seek":
+            try:
+                seconds = int(seconds)
+            except (TypeError, ValueError):
+                seconds = 0
+            if not seconds:
+                raise PCError("на сколько перемотать: нужно seconds, меньше нуля — назад")
         own = self.player if self.player is not None and self.player.active else None
         if own and action != "status":
-            return own.control(action)
+            return own.control(action, seconds)
         try:
             players = await self.players()
         except PCError:
@@ -321,7 +332,14 @@ class PC:
         else:
             targets = (playing or players)[:1]
         for p in targets:
-            await self._gdbus(p["bus"], "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player." + MEDIA_ACTIONS[action])
+            if action in SEEK_ACTIONS:
+                # Seek — сдвиг в микросекундах; сдвиг до начала MPRIS обрезает нулём. «--»: число может быть
+                # отрицательным, а gdbus принял бы его за свой ключ
+                shift = seconds * 1_000_000 if action == "seek" else -10 ** 12
+                await self._gdbus(p["bus"], "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player.Seek",
+                                  "--", str(shift))
+            else:
+                await self._gdbus(p["bus"], "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player." + MEDIA_ACTIONS[action])
         if not targets:
             return "Уже играет: " + self._describe(playing[0]) if action == "play" else "Сейчас ничего не играет."
         return "Выполнено: " + ", ".join(p["app"] for p in targets)

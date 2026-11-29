@@ -35,16 +35,28 @@ class Notifier:
         names = [n for n, on in (("Telegram", self.telegram), ("push", self.ntfy)) if on]
         return " и ".join(names)
 
-    async def send(self, text: str, title: str = "Jarvis", priority: int = 3) -> None:
+    async def send(self, text: str, title: str = "Jarvis", priority: int = 3, private: bool = True) -> None:
+        """private — в тексте может быть личное (ответ агента, планы на день): в push уходит только заголовок.
+
+        Сервер ntfy часто чужой (ntfy.sh), а тема — просто имя: полный ответ там читал бы кто угодно.
+        Telegram получает текст целиком. private=False — служебное: «ядро не отвечает», «зовут».
+        """
         if not self.available:
             log.info("уведомление некуда отправить: %s", text[:200])
         await self._telegram(text)
-        await self._push(text, title, priority, ["robot"])
+        if private:
+            where = "в Telegram" if self.telegram else "в приложении Jarvis"
+            await self._push(f"Подробности — {where}.", title, priority, ["robot"])
+        else:
+            await self._push(text, title, priority, ["robot"])
 
-    async def confirm(self, confirm_id: str, title: str, details: str) -> None:
-        """Telegram — с кнопками. В push только напоминание: секретов и ссылок на действие в нём нет."""
+    async def confirm(self, confirm_id: str, title: str, details: str, buttons: bool = True) -> None:
+        """Telegram — с кнопками. В push только напоминание: секретов и ссылок на действие в нём нет.
+
+        buttons=False — ответить можно только в приложении: в Telegram уходит просто текст.
+        """
         markup = None
-        if self.telegram:
+        if self.telegram and buttons:
             from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
             markup = InlineKeyboardMarkup(inline_keyboard=[[
@@ -52,9 +64,11 @@ class Notifier:
                 InlineKeyboardButton(text="❌ Нет", callback_data=f"cf:{confirm_id}:n"),
             ]])
         body = f"Нужно подтверждение: {title}" + (f"\n\n{details[:1500]}" if details else "")
+        if not buttons:
+            body += "\n\nОтвет — в приложении Jarvis."
         await self._telegram(body, markup)
-        await self._push(f"{title}\nОткройте приложение или Telegram, чтобы ответить.",
-                         "Нужно подтверждение", 5, ["warning"])
+        hint = "Откройте приложение или Telegram, чтобы ответить." if buttons else "Ответ — в приложении Jarvis."
+        await self._push(f"{title}\n{hint}", "Нужно подтверждение", 5, ["warning"])
 
     async def alert(self, item_id: int, text: str, priority: int = 4, stop: bool = False) -> None:
         """Сработал таймер, напоминание или будильник. В Telegram — кнопки «стоп» и «отложить»."""

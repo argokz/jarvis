@@ -25,6 +25,7 @@ DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 DAY_GROUPS = {"daily": range(7), "weekdays": range(5), "weekends": (5, 6)}
 RING_MAX = 600.0       # звенит не дольше: если дома никого, шуметь вечно незачем
 MISSED_AFTER = 600.0   # таймер и будильник, опоздавшие сильнее (ядро не работало), уже не звенят
+SINK_TIMEOUT = 3.0     # голосовой клиент, не принявший звонок за это время, считается уснувшим
 RECENT = 300.0         # «отложи» относится и к напоминанию, прозвучавшему не раньше
 TICK = 5.0             # не спать дольше: после сна ПК часы уходят вперёд скачком
 SNOOZE = 10            # минут, если не сказано иначе
@@ -472,8 +473,8 @@ class Scheduler:
             if item["kind"] == "reminder":
                 self._set(item["id"], state="done", fired=now)
                 was = f" Было назначено на {clock_text(datetime.fromtimestamp(item['due']))}." if late > 120 else ""
-                await self._emit(item, "said", suffix=was)
                 self._notify(item, title + "." + was, priority=4)
+                await self._emit(item, "said", suffix=was)
             elif late > MISSED_AFTER:
                 self._set(item["id"], state="missed", fired=now)
                 self._notify(item, f"{title} — пропущен: в это время ядро не работало.", priority=4)
@@ -481,9 +482,10 @@ class Scheduler:
                 continue
             else:
                 self._set(item["id"], state="ringing", fired=now)
-                await self._emit(item, "ringing")
+                # на телефон — до рассылки клиентам: уснувший клиент не должен задерживать будильник
                 if item["kind"] == "alarm" or not self.has_voice():
                     self._notify(item, title + ".", priority=5 if item["kind"] == "alarm" else 4, stop=True)
+                await self._emit(item, "ringing")
             self.store.log(self.user, "schedule", "alert", item["kind"], {"id": item["id"], "text": title})
             self._note(f"сработало: {self.label(item)}")
         for item in self._rows("state='ringing' AND fired<=?", (now - RING_MAX,)):
@@ -491,7 +493,8 @@ class Scheduler:
             await self._emit(item, "stopped")
             if self.notifier:
                 self._spawn(self.notifier.send(
-                    f"{self.title(item)} — звенел {span_text(RING_MAX)}, никто не выключил. Остановил сам."))
+                    f"{self.title(item)} — звенел {span_text(RING_MAX)}, никто не выключил. Остановил сам.",
+                    private=False))  # как и сам звонок (alert): без названия push бесполезен
         for hook in self.hooks:
             try:
                 await hook()
@@ -522,11 +525,17 @@ class Scheduler:
                  "text": self.title(item) + suffix, "speech": self.title(item, spoken=True) + "."}
         if self.bus:
             self.bus.publish(event)
-        for sink in self.sinks:
+
+        async def deliver(sink) -> None:
             try:
-                await sink(event)
+                await asyncio.wait_for(sink(event), SINK_TIMEOUT)
+            except TimeoutError:
+                log.warning("планировщик: клиент не принял событие за %s с", SINK_TIMEOUT)
             except Exception:
                 log.exception("планировщик: клиент не принял событие")
+
+        # все клиенты сразу и с тайм-аутом: один подвисший не задерживает остальных и следующие срабатывания
+        await asyncio.gather(*(deliver(sink) for sink in self.sinks))
 
     def _notify(self, item: dict, text: str, priority: int, stop: bool = False) -> None:
         if self.notifier:

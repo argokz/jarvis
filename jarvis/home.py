@@ -5,8 +5,10 @@
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
+from collections.abc import Iterable
 
 import httpx
 
@@ -16,9 +18,32 @@ log = logging.getLogger("jarvis.home")
 SKIP = frozenset({"llm__GetDateTime", "assist_satellite__HassBroadcast", "intent__HassCancelAllTimers"})
 # Только читают состояние: после них модель должна ответить по результату.
 READ_ONLY = frozenset({"homeassistant__GetLiveContext", "todo__get_items"})
+# Домены и инструменты, которые всегда требуют подтверждения владельца
+CRITICAL_DOMAINS = frozenset({"lock", "alarm_control_panel"})
+
+
+def needs_confirm(tool: str, targets: Iterable[str], rules: Iterable[str] = (), *, domain: str = "") -> bool:
+    """Нужно ли спросить подтверждение владельца перед действием в умном доме."""
+    if tool in READ_ONLY or tool.endswith("__GetLiveContext") or tool.endswith("__get_items"):
+        return False
+    low_tool = tool.casefold()
+    if domain.casefold() in CRITICAL_DOMAINS or "unlock" in low_tool or "disarm" in low_tool:
+        return True
+    norm_targets = [" ".join(str(t).split()).casefold() for t in targets if t]
+    for raw in rules:
+        rule = " ".join(str(raw).split()).casefold()
+        if not rule:
+            continue
+        if "." in rule:
+            if any(t == rule for t in norm_targets):
+                return True
+        elif any(rule in t for t in norm_targets):
+            return True
+    return False
 TTL = 300.0       # список устройств и инструментов меняется редко
 RETRY = 30.0      # HA недоступен — не проверять на каждой реплике
 LIST_TIMEOUT = 2.0
+STALE_MAX = 3600.0  # HA не отвечает — прежний список устройств годен ещё час
 CALL_TIMEOUT = 10.0  # облачные устройства отвечают не сразу
 
 
@@ -34,7 +59,21 @@ class Home:
         self._client = client or httpx.AsyncClient()
         self._clock = clock
         self._cache: tuple[float, tuple[list[dict], str] | None] | None = None
+        self._good: tuple[float, tuple[list[dict], str]] | None = None  # последний полученный список и когда
+        self._refresh: asyncio.Task | None = None
         self._id = 0
+        # Владелец поменял дом (имя, комнату, имена для голоса): прежний список уже неверен — следующая реплика
+        # ждёт новый, а загрузка, начатая до изменения, не должна записать старое поверх.
+        self._dirty = False
+        self._gen = 0
+        self.confirm = None  # async fn(tool, args) -> bool
+        self.confirm_rules = lambda: ()
+
+    def invalidate(self) -> None:
+        """Сбросить список устройств: «Клод, включи торшер» сразу после нового имени «торшер» должно сработать."""
+        self._gen += 1
+        self._dirty = True
+        self._cache = None
 
     async def _rpc(self, method: str, params: dict | None = None, timeout: float = LIST_TIMEOUT) -> dict:
         self._id += 1
@@ -63,6 +102,20 @@ class Home:
         now = self._clock()
         if self._cache and now < self._cache[0]:
             return self._cache[1]
+        good = None if self._dirty else self._fresh_good(now)
+        if good is not None:
+            # Список устарел, но есть прежний: реплика его и берёт, а новый подтягивается в фоне —
+            # иначе каждые пять минут фраза ждала бы ответа HA.
+            if self._refresh is None or self._refresh.done():
+                self._refresh = asyncio.get_running_loop().create_task(self._load())
+            return good
+        return await self._load()
+
+    def _fresh_good(self, now: float) -> tuple[list[dict], str] | None:
+        return self._good[1] if self._good and now - self._good[0] < STALE_MAX else None
+
+    async def _load(self) -> tuple[list[dict], str] | None:
+        now, gen = self._clock(), self._gen
         try:
             listed = (await self._rpc("tools/list")).get("tools", [])
             tools = [{"name": t["name"], "description": t.get("description", ""), "input_schema": t["inputSchema"]}
@@ -79,11 +132,28 @@ class Home:
         except (HomeError, KeyError, TypeError, AttributeError) as e:
             log.warning("умный дом для роутера недоступен: %r", e)
             value = None
-        self._cache = (now + (TTL if value else RETRY), value)
+        if gen != self._gen:  # пока грузили, дом поменяли: этот список уже старый, не запоминаем его
+            return value or self._fresh_good(now)
+        if value:
+            self._dirty = False
+            self._good = (now, value)
+            self._cache = (now + TTL, value)
+            return value
+        # сбой — не убираем дом из реплик: прежний список ещё годен, а вызов, если HA лежит, сам скажет об ошибке
+        value = self._fresh_good(now)
+        self._cache = (now + RETRY, value)
         return value
 
     async def call(self, name: str, args: dict) -> tuple[str, bool]:
         """Вызвать инструмент HA. Возвращает (текст результата, ошибка ли)."""
+        if self.confirm is not None:
+            targets = [str(args[k]) for k in ("name", "entity_id", "area") if args.get(k)]
+            doms = args.get("domain") or []
+            dom_list = [str(d) for d in (doms if isinstance(doms, list) else [doms])]
+            rules = tuple(self.confirm_rules())
+            if needs_confirm(name, targets, rules) or any(needs_confirm(name, targets, rules, domain=d) for d in dom_list):
+                if not await self.confirm(name, args):
+                    return "Действие требует подтверждения владельца и было отклонено.", True
         try:
             res = await self._rpc("tools/call", {"name": name, "arguments": args}, timeout=CALL_TIMEOUT)
         except HomeError as e:  # модель должна сказать об этом, а не «готово»

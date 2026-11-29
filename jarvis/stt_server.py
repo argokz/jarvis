@@ -24,6 +24,10 @@ from fastapi import FastAPI, HTTPException, Request
 RATES = {8000, 16000, 22050, 24000, 32000, 44100, 48000}  # частоты, которые модель принимает сама
 MAX_BYTES = 30 * 1024 * 1024
 DEFAULT_MODEL = "gigaam-v3-e2e-ctc"  # с пунктуацией и числами цифрами
+TARGET_LEVEL = 0.05   # уровень речи после выравнивания (−26 дБ): RMS кадров, 90-й процентиль
+MAX_GAIN = 10.0       # не больше +20 дБ: тихий микрофон поднимается, тишина и шум — нет
+SILENCE_LEVEL = 1e-4  # тише −80 дБ — это тишина, её не трогаем
+PEAK = 0.95
 
 
 class DecodeError(Exception):
@@ -51,14 +55,48 @@ def decode(data: bytes) -> tuple[np.ndarray, int]:
     return np.frombuffer(p.stdout, dtype=np.int16).astype(np.float32) / 32768, 16000
 
 
-def create_app(recognize, name: str = DEFAULT_MODEL) -> FastAPI:
-    """recognize(samples, rate) -> str — сама модель; в тестах подменяется."""
+def prepare(x: np.ndarray, rate: int, *, target: float = TARGET_LEVEL, max_gain: float = MAX_GAIN,
+            boost_only: bool = True) -> np.ndarray:
+    """Выравнивает громкость перед распознаванием.
+
+    Убирает постоянную составляющую и усиливает речь до `target`: уровень речи — 90-й процентиль
+    громкости кадров по 20 мс, так паузы между словами его не занижают. Усиление ограничено
+    `max_gain`, чтобы тишину и шум не раздувало, и пиком 0,95, чтобы не было перегрузки. Громкую
+    запись по умолчанию не ослабляет (boost_only). Почти полную тишину оставляет как есть.
+    """
+    x = np.asarray(x, dtype=np.float32)
+    if x.size == 0:
+        return x
+    x = x - np.float32(x.mean())
+    frame = max(rate // 50, 1)
+    n = x.size // frame
+    frames = x[: n * frame].reshape(n, frame) if n else x[None, :]
+    level = float(np.percentile(np.sqrt(np.mean(frames ** 2, axis=1)), 90))
+    peak = float(np.abs(x).max())
+    if level < SILENCE_LEVEL or peak == 0:
+        return x
+    gain = min(target / level, max_gain, PEAK / peak)
+    if boost_only:
+        gain = max(gain, 1.0)  # громкое не трогаем; запись с пиком выше PEAK тоже остаётся как есть
+    return x if gain == 1.0 else (x * np.float32(gain)).astype(np.float32)
+
+
+def env_flag(name: str, default: bool) -> bool:
+    value = os.getenv(name, "").strip().lower()
+    return default if not value else value not in ("0", "false", "no", "off", "нет")
+
+
+def create_app(recognize, name: str = DEFAULT_MODEL, normalize: bool = True) -> FastAPI:
+    """recognize(samples, rate) -> str — сама модель; в тестах подменяется.
+
+    normalize — выравнивать громкость (prepare) перед распознаванием.
+    """
     app = FastAPI(title="Jarvis STT")
     lock = asyncio.Lock()  # модель одна: реплики распознаются по очереди
 
     @app.get("/health")
     async def health() -> dict:
-        return {"ok": True, "model": name}
+        return {"ok": True, "model": name, "normalize": normalize}
 
     @app.post("/v1/audio/transcriptions")
     async def transcribe(request: Request) -> dict:
@@ -75,6 +113,8 @@ def create_app(recognize, name: str = DEFAULT_MODEL) -> FastAPI:
             raise HTTPException(400, str(e)) from e
         if samples.size < rate // 10:  # короче 0,1 с — распознавать нечего
             return {"text": "", "duration": samples.size / rate, "took": 0.0}
+        if normalize:
+            samples = prepare(samples, rate)
         started = time.monotonic()
         async with lock:
             text = await asyncio.to_thread(recognize, samples, rate)
@@ -101,11 +141,14 @@ def main() -> None:
     p.add_argument("--model", default=os.getenv("JARVIS_STT_ENGINE", DEFAULT_MODEL),
                    help="имя модели onnx-asr: gigaam-v3-e2e-ctc, gigaam-v3-ctc, gigaam-v3-e2e-rnnt …")
     p.add_argument("--quantization", default="int8", help="int8 — быстрее и втрое меньше; пусто — полная модель")
+    p.add_argument("--normalize", action=argparse.BooleanOptionalAction,
+                   default=env_flag("JARVIS_STT_NORMALIZE", True),
+                   help="выравнивать громкость перед распознаванием (JARVIS_STT_NORMALIZE, по умолчанию да)")
     args = p.parse_args()
     print(f"Загружаю {args.model}…")
     recognize = load(args.model, args.quantization)
     recognize(np.zeros(16000, dtype=np.float32), 16000)  # прогрев: первая реплика не должна ждать
-    uvicorn.run(create_app(recognize, args.model), host=args.host, port=args.port, log_level="warning")
+    uvicorn.run(create_app(recognize, args.model, args.normalize), host=args.host, port=args.port, log_level="warning")
 
 
 if __name__ == "__main__":

@@ -141,12 +141,153 @@ async def test_stream_that_does_not_open_is_asked_again_then_skipped():
     assert d.runs[-1] == ("http://stream/t1/2", 0.0) and p.index == 0
     await d.end(code=1, after=0.5)                           # и снова нет — следующий трек
     assert p.index == 1 and p.error == "не удалось проиграть «Кино — Песня 1»"
-    await d.end(code=1, after=120.0)                         # оборвался посреди трека — это не «не открылся»
+    await d.end(code=1, after=120.0)                         # оборвался посреди трека — это не «не открылся»:
+    assert p.index == 1 and d.runs[-1] == ("http://stream/t2/2", 120.0)   # свежий адрес, с того же места
+    await d.end(after=80.0)
     assert p.index == 2
     for _ in range(6):
         await d.end(code=1, after=0.1)
     assert p.state == "stopped" and p.index == 4             # три трека подряд не открылись — хватит
     assert "Последняя ошибка: не удалось проиграть «Кино — Песня 5»" in p.status()
+
+
+async def test_endless_queue_asks_for_more_when_the_last_track_starts():
+    d = Deck()
+    p = d.player()
+    asked = []
+
+    async def more(last):
+        asked.append(last.ref)
+        n = int(last.ref[1:])
+        return [Track(f"Песня {i}", "Сплин", 200.0, "fake", f"t{i}") for i in (n, n + 1, n + 2)]   # повтор отброшен
+
+    p.play(tracks(2), more)
+    await settle()
+    assert asked == []
+    await d.end()
+    assert asked == ["t2"] and [t.ref for t in p.queue] == ["t1", "t2", "t3", "t4"]   # заранее, пока играет последний
+    await d.end()
+    await d.end()
+    assert p.current.ref == "t4" and asked == ["t2", "t4"]
+    assert p.control("next") == "Играет: Сплин — Песня 5"
+    await settle()
+    p.control("next")
+    await settle()
+    assert p.current.ref == "t6"
+    assert p.control("next") == "Играет: Сплин — Песня 7"
+    p.stop()
+    assert p._more is None
+
+
+async def test_next_on_the_last_wave_track_waits_for_the_next_batch():
+    d = Deck()
+    p = d.player()
+    gate = asyncio.Event()
+
+    async def more(last):
+        await gate.wait()
+        return [Track("Новая", "Сплин", 200.0, "fake", "n1")]
+
+    p.play(tracks(1), more)
+    await settle()
+    assert p.control("next") == "Подбираю, что дальше." and p.state == "playing"
+    await settle()
+    gate.set()
+    await settle()
+    assert p.current.ref == "n1" and d.runs[-1] == ("http://stream/n1/1", 0.0)
+
+    async def empty(last):
+        raise MusicError("сеть")
+
+    p.play(tracks(1), empty)
+    await settle()
+    p.control("next")
+    await settle()
+    assert p.state == "stopped" and "волна не дала" in p.error
+
+
+async def test_seek_forward_back_and_restart_the_track():
+    d = Deck()
+    p = d.player()
+    p.play(tracks(2))
+    await settle()
+    d.now += 40
+    assert p.control("seek", 30) == "Играет с 1:10: Кино — Песня 1" and d.procs[0].killed
+    await settle()
+    assert d.runs[-1] == ("http://stream/t1/1", 70.0)                 # тот же адрес, с новой секунды
+    d.now += 5
+    assert p.control("seek", -100) == "Играет с 0:00: Кино — Песня 1"  # раньше начала — с начала
+    await settle()
+    d.now += 50
+    assert p.control("restart") == "Играет сначала: Кино — Песня 1"
+    await settle()
+    assert d.runs[-1] == ("http://stream/t1/1", 0.0) and p.index == 0
+    p.control("pause")
+    assert p.control("seek", 90) == "На паузе, продолжит с 1:30: Кино — Песня 1" and len(d.runs) == 4
+    p.control("play")
+    await settle()
+    assert d.runs[-1][1] == 90.0
+    with pytest.raises(MusicError, match="seconds"):
+        p.control("seek")
+    assert p.control("seek", 500) == "Играет: Кино — Песня 2"         # дальше конца — следующий трек
+    live = Track("Лофи радио", duration=None, source="fake", ref="live")
+    p.play([live])
+    await settle()
+    assert p.control("seek", 30) == "Это прямой эфир, его не перемотать."
+
+
+async def test_seek_while_the_assistant_speaks_lands_after_it():
+    d = Deck()
+    p = d.player()
+    p.play(tracks(1))
+    await settle()
+    d.now += 60
+    p.hold()                                                          # слушаем команду — музыка молчит
+    d.now += 4
+    assert p.control("seek", 10) == "Играет с 1:10: Кино — Песня 1"
+    await settle()
+    assert len(d.runs) == 1                                           # пока ассистент говорит — тихо
+    p.release()
+    await settle()
+    assert d.runs[-1] == ("http://stream/t1/1", 70.0)
+
+
+async def test_stream_cut_after_30_seconds_continues_from_the_same_second():
+    """Яндекс рвёт поток примерно через 30 с, а ffplay выходит с кодом 0 — раньше играл следующий трек."""
+    d = Deck()
+    p = d.player()
+    p.play(tracks(2))
+    await settle()
+    await d.end(code=0, after=30.0)
+    assert p.index == 0 and d.runs[-1] == ("http://stream/t1/2", 30.0)
+    await d.end(code=0, after=40.0)
+    assert p.index == 0 and d.runs[-1] == ("http://stream/t1/3", 70.0)
+    await d.end(code=0, after=128.0)                         # доиграл: до конца меньше TAIL — это конец
+    assert p.index == 1 and d.runs[-1] == ("http://stream/t2/1", 0.0)
+    for _ in range(music.MAX_RESUMES):                       # рвётся снова и снова — не бесконечно
+        await d.end(code=0, after=10.0)
+    assert p.index == 1 and len(d.runs) == 3 + 1 + music.MAX_RESUMES
+    await d.end(code=0, after=10.0)
+    assert p.state == "stopped"
+    live = Track("Лофи радио", duration=None, source="fake", ref="live")
+    p.play([live, *tracks(1)])
+    await settle()
+    await d.end(code=0, after=30.0)                          # у эфира длины нет — сравнивать не с чем
+    assert p.index == 1
+
+
+async def test_ffplay_reconnects_to_web_streams(monkeypatch):
+    seen = []
+
+    async def exec_(*args, **kw):
+        seen.append(args)
+
+    monkeypatch.setattr(music.asyncio, "create_subprocess_exec", exec_)
+    await music.ffplay("https://api.music.yandex.net/x.mp3", 12.0, 30)
+    await music.ffplay("/home/song.mp3", 0.0)
+    web, local = seen
+    assert web[-1].startswith("https://") and "-reconnect" in web and "-reconnect_streamed" in web
+    assert web[web.index("-ss") + 1] == "12.0" and "-reconnect" not in local
 
 
 async def test_source_errors_do_not_leave_the_player_playing_forever():
@@ -302,9 +443,17 @@ class YaClient:
         self.asked.append(("album", album_id))
         return NS(volumes=[[ya_track(1), ya_track(2)], [ya_track(3)]])
 
-    async def rotor_station_tracks(self, station):
-        self.asked.append(("station", station))
-        return NS(sequence=[NS(track=ya_track(7, "Сплин")), NS(track=ya_track(8, "Сплин", available=False))])
+    async def rotor_station_tracks(self, station, queue=None):
+        self.asked.append(("station", station) if queue is None else ("station", station, queue))
+        first = 7 if queue is None else int(queue.split(":")[0]) + 2
+        return NS(batch_id=f"b{first}", sequence=[NS(track=ya_track(first, "Сплин")),
+                                                  NS(track=ya_track(first + 1, "Сплин", available=False))])
+
+    async def rotor_station_feedback_radio_started(self, station, from_, batch_id=None):
+        self.asked.append(("radio started", batch_id))
+
+    async def rotor_station_feedback_track_started(self, station, track_id, batch_id=None):
+        self.asked.append(("track started", track_id, batch_id))
 
     async def users_likes_tracks(self):
         return NS(tracks=[NS(track_id="5:1"), NS(track_id="6:1")])
@@ -350,10 +499,50 @@ async def test_yandex_wave_likes_and_stream():
     src = yandex(c)
     for query in ("Моя волна", "", "мою волну!"):
         assert [t.label for t in await src.search(query, 20)] == ["Сплин — Песня 7"]      # недоступный трек отброшен
-    assert c.asked == [("station", "user:onyourwave")] * 3
+    assert c.asked == [("station", "user:onyourwave"), ("radio started", "b7")] * 3
     assert [t.title for t in await src.search("моё любимое", 20)] == ["Песня 5", "Песня 6"]
     assert await src.resolve(Track("Песня", "Кино", ref="1:9")) == "https://ya/1:9/320.mp3"   # лучший mp3, не aac
     assert not Yandex("").available and src.available
+
+
+async def test_yandex_wave_is_endless_and_tells_yandex_what_started():
+    c = YaClient()
+    src = yandex(c)
+    for query in ("волну", "Моя волна Яндекса", "включи мою волну"[7:]):
+        assert src.endless(query)
+    assert not src.endless("Кино") and not src.endless("волна DJ Smash")
+    first = await src.search("моя волна", 20)
+    c.asked.clear()
+    more = await src.more(first[-1])
+    # без отметок «начат» Яндекс отдаёт почти ту же порцию — отмечаем всю прошлую, и недоступный трек тоже
+    assert c.asked == [("track started", "7:9", "b7"), ("track started", "8:9", "b7"),
+                       ("station", "user:onyourwave", "7:9")]
+    assert [t.ref for t in more] == ["9:9"]
+    c.asked.clear()
+    await src.more(more[-1])
+    assert c.asked[0] == ("track started", "9:9", "b9")
+
+
+async def test_yandex_likes_skip_audiobooks_and_daily_playlists_come_from_the_feed():
+    class Mine(YaClient):
+        async def tracks(self, ids):
+            found = await super().tracks(ids)
+            found[0].type = "audiobook"            # глава «Призрака Канта» в лайках
+            return found
+
+        async def feed(self):
+            day = NS(tracks=[NS(track_id="11:1"), NS(track_id="12:1")])
+            return NS(generated_playlists=[NS(type="neverHeard", data=NS(tracks=[NS(track_id="20:1")])),
+                                           NS(type="playlistOfTheDay", data=day)])
+
+    c = Mine()
+    src = yandex(c)
+    for query in ("мои любимые песни", "Моё любимое", "мне нравится"):
+        assert [t.title for t in await src.search(query, 20)] == ["Песня 6"]
+    assert [t.title for t in await src.search("Плейлист дня", 20)] == ["Песня 11", "Песня 12"]
+    assert [t.title for t in await src.search("дежавю", 20)] == ["Песня 20"]
+    assert not any(a[0] == "search" for a in c.asked)
+    assert not src.endless("плейлист дня")
 
 
 async def test_yandex_errors_are_music_errors():
@@ -468,6 +657,17 @@ async def test_music_play_searches_the_default_source_and_says_what_it_found():
     assert make(("youtube", "yandex"), default="spotify")[0].default == "youtube"    # неизвестный — первый из подключённых
 
 
+async def test_music_play_makes_only_the_wave_endless():
+    d = Deck()
+    src = yandex(YaClient(found=[ya_track(1), ya_track(2)]))
+    m = Music([src], None, "yandex", spawn=d.spawn, clock=lambda: d.now)
+    await m.play({"query": "мою волну"})
+    assert m.player._more == src.more
+    await m.play({"query": "Кино"})
+    assert m.player._more is None
+    m.player.stop()
+
+
 async def test_music_play_on_the_station_and_refusals():
     m, d, src = make(("youtube",), station=True)
     assert await m.play({"query": "Кино", "where": "station"}) == "Попросил Станцию: «включи музыку кино»."
@@ -533,6 +733,7 @@ async def test_pc_media_goes_to_the_assistants_music_first():
     assert await box.media("pause") == "Пауза: Кино — Песня 1" and cmds == []   # своя музыка — браузер не трогаем
     assert await box.media("status") == "На паузе: Кино — Песня 1 (1 из 3)\nchromium: играет, Видео"
     assert await box.media("next") == "Играет: Кино — Песня 2"
+    assert await box.call("pc_media", {"action": "restart"}) == "Играет сначала: Кино — Песня 2"
     assert await box.media("stop") == "Музыка остановлена." and not m.player.active
     assert await box.media("stop") == "Выполнено: chromium" and cmds[-1][8].endswith("Player.Stop")
     browser.clear()

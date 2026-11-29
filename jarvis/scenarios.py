@@ -34,7 +34,7 @@ from pathlib import Path
 
 import frontmatter
 
-from . import music, pc, schedule, wake
+from . import music, pc, schedule, tv as tv_mod, wake
 
 log = logging.getLogger("jarvis.scenarios")
 
@@ -60,8 +60,11 @@ STEPS_HELP = (
     "уведомление на экране; {\"timer\": \"10m\"}; "
     "{\"alarm\": \"07:00\"} или {\"alarm\": {\"at\": \"07:00\", \"repeat\": \"weekdays\"}}; {\"remind\": "
     "{\"at\": \"08:00\", \"text\": \"…\"}} или {\"in\": \"30m\"}; {\"say\": \"фраза\"} — произнести; "
-    "{\"ask\": \"задача\"} — поручить агенту и произнести ответ."
+    "{\"ask\": \"задача\"} — поручить агенту и произнести ответ; {\"brief\": true} — сводка дня: приветствие, "
+    "дата, погода, напоминания и будильники на сегодня; {\"brief\": {\"send\": true}} — то же и сообщением в "
+    "Telegram или ntfy."
 )
+WEEKDAYS = ("понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье")
 RUN_TOOL = {
     "name": "scenario_run",
     "description": "Запустить сценарий пользователя. name — название сценария. Возвращает то, что сценарий произнёс.",
@@ -106,6 +109,16 @@ class Step:
     kind: str
     args: dict
     text: str  # как показать человеку: «включить: Торшер»
+
+
+# Шаги, которые жилец кнопкой не запускает: поручение агенту (разговор с ассистентом жильцу не дан) и
+# действия на компьютере владельца. Свет, музыка, таймеры, «сказать» — общие для дома.
+OWNER_STEPS = frozenset({"ask", "open", "youtube", "volume", "media"})
+
+
+def owner_only(sc: "Scenario") -> list[str]:
+    """Шаги сценария, которые может запускать только владелец (как их показать человеку)."""
+    return [step.text for step in sc.steps if step.kind in OWNER_STEPS]
 
 
 @dataclass
@@ -344,8 +357,38 @@ def parse_step(raw) -> Step:
     if kind == "ask":
         text = _text(v, kind, 1000)
         return Step(kind, {"text": text}, f"поручить агенту: {text}")
-    raise ScenarioError(f"неизвестный шаг «{kind}»: on, off, home, volume, media, music, youtube, open, notify, "
-                        "timer, alarm, remind, say, ask")
+    if kind == "brief":
+        if v is True or v is None:
+            send = False
+        elif isinstance(v, dict) and set(v) <= {"send"} and isinstance(v.get("send", False), bool):
+            send = bool(v.get("send"))
+        else:
+            raise ScenarioError("brief: true или {send: true}")
+        return Step(kind, {"send": send}, "сводка дня" + (" и сообщение" if send else ""))
+    if kind == "tv":
+        if isinstance(v, str) and v.strip():
+            cmd = v.strip().lower()
+            if cmd in ("power_on", "power_off"):
+                return Step(kind, {"action": cmd}, "включить ТВ" if cmd == "power_on" else "выключить ТВ")
+            if cmd in tv_mod.KEYS:
+                return Step(kind, {"action": "key", "key": cmd}, f"пульт ТВ: {cmd}")
+            raise ScenarioError("tv: power_on, power_off, кнопка пульта или {action: app|youtube, ...}")
+        if isinstance(v, dict) and v.get("action") in ("power_on", "power_off", "key", "app", "youtube"):
+            act = v["action"]
+            if act in ("power_on", "power_off"):
+                return Step(kind, {"action": act}, "включить ТВ" if act == "power_on" else "выключить ТВ")
+            if act == "key" and isinstance(v.get("key"), str) and v["key"].strip().lower() in tv_mod.KEYS:
+                k = v["key"].strip().lower()
+                return Step(kind, {"action": "key", "key": k}, f"пульт ТВ: {k}")
+            if act == "app" and isinstance(v.get("app"), str) and v["app"].strip():
+                a = v["app"].strip()
+                return Step(kind, {"action": "app", "app": a}, f"приложение на ТВ: {a}")
+            if act == "youtube" and isinstance(v.get("query"), str) and v["query"].strip():
+                q = v["query"].strip()[:200]
+                return Step(kind, {"action": "youtube", "query": q}, f"YouTube на ТВ: {q}")
+        raise ScenarioError("tv: power_on, power_off, {action: app, app: ...} или {action: youtube, query: ...}")
+    raise ScenarioError(f"неизвестный шаг «{kind}»: on, off, home, tv, volume, media, music, youtube, open, notify, "
+                        "timer, alarm, remind, say, ask, brief")
 
 
 def parse(name: str, meta: dict) -> Scenario:
@@ -386,11 +429,13 @@ def describe(sc: Scenario) -> str:
 
 class Scenarios:
     def __init__(self, vault: Path, store, home=None, computer=None, scheduler=None, brain=None, notifier=None,
-                 confirm=None, clock=time.time, user: str = "owner", tunes=None):
+                 confirm=None, clock=time.time, user: str = "owner", tunes=None, sky=None, tv=None):
         self.vault, self.store, self.user, self.clock = vault, store, user, clock
         self.home, self.computer, self.scheduler, self.brain = home, computer, scheduler, brain
         self.notifier, self.confirm = notifier, confirm
         self.tunes = tunes     # music.Music или None
+        self.sky = sky         # weather.Weather или None
+        self.tv = tv           # tv.TV или None
         self.announce = None   # async fn(фраза) -> bool: произнести на голосовых клиентах; False — некому
         self.journal = None    # fn(строка): дневной журнал в vault
         self._sig: list | None = None
@@ -525,6 +570,14 @@ class Scenarios:
             except music.MusicError as e:
                 raise ScenarioError(str(e)) from e
             return None
+        if kind == "tv":
+            if self.tv is None or not self.tv.available:
+                raise ScenarioError("телевизор Android TV не подключён")
+            try:
+                await self.tv.call(args)
+            except tv_mod.TVError as e:
+                raise ScenarioError(str(e)) from e
+            return None
         if kind in ("timer", "alarm", "remind"):
             if self.scheduler is None:
                 raise ScenarioError("планировщик не подключён")
@@ -532,6 +585,12 @@ class Scenarios:
                 return await self.scheduler.call("schedule_set", args, channel)
             except schedule.ScheduleError as e:
                 raise ScenarioError(str(e)) from e
+        if kind == "brief":
+            text = await self.brief()
+            if args.get("send") and self.notifier:
+                with contextlib.suppress(Exception):  # сообщение — дополнение: сводка всё равно прозвучит
+                    await self.notifier.send(text, title="Сводка дня")
+            return text
         if kind == "ask":
             if agent:  # сценарий запустил сам агент: его ход ещё идёт, второй начать нельзя
                 return f"Поручение из сценария, выполни его: {args['text']}"
@@ -542,6 +601,30 @@ class Scenarios:
                 raise ScenarioError(reply.text[:200])
             return reply.text
         raise ScenarioError(f"неизвестный шаг «{kind}»")
+
+    async def brief(self) -> str:
+        """Сводка дня без модели: приветствие, дата, погода, напоминания и будильники до конца суток."""
+        now = datetime.fromtimestamp(self.clock())
+        greet = ("Доброе утро" if 4 <= now.hour < 12 else "Добрый день" if 12 <= now.hour < 17
+                 else "Добрый вечер" if 17 <= now.hour < 23 else "Доброй ночи")
+        parts = [f"{greet}. Сегодня {WEEKDAYS[now.weekday()]}, {now.day} {schedule.MONTHS[now.month - 1]}."]
+        if self.sky is not None and self.sky.available:
+            try:
+                parts.append(await self.sky.brief())
+            except Exception as e:  # noqa: BLE001 — без погоды сводка всё равно нужна
+                log.warning("сводка: погода: %s", e)
+                parts.append("Погоду узнать не удалось.")
+        if self.scheduler is not None:
+            end = (now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)).timestamp()
+            today = [i for i in self.scheduler.active()
+                     if i["state"] == "pending" and i["kind"] in ("alarm", "reminder") and i["due"] < end]
+            items = []
+            for i in sorted(today, key=lambda i: i["due"]):
+                at = schedule.clock_text(datetime.fromtimestamp(i["due"]), spoken=True)
+                what = i["text"] or ("будильник" if i["kind"] == "alarm" else "напоминание")
+                items.append(f"в {at} — {what}")
+            parts.append(("На сегодня: " + "; ".join(items) + ".") if items else "Напоминаний на сегодня нет.")
+        return " ".join(parts)
 
     async def execute(self, sc: Scenario, channel: str, agent: bool = False) -> str:
         """Выполнить целиком и вернуть сказанное одной строкой — результат инструмента scenario_run."""
@@ -697,3 +780,14 @@ class Scenarios:
         head, n = re.subn(r"(?m)^enabled[ \t]*:.*\n", line, found[2] or "")
         path.write_text(found[1] + (head if n else head + line) + found[3] + text[found.end():], encoding="utf-8")
         return next(s for s in self.load() if s.id == name)
+
+    def delete(self, name: str) -> None:
+        """Удалить заметку сценария из vault."""
+        sc = next((s for s in self.load() if s.id == name), None)
+        if sc is None:
+            raise ScenarioError(f"нет сценария «{name}»")
+        if sc.id in self._running:
+            raise ScenarioError(f"сценарий «{sc.id}» сейчас выполняется")
+        (self.vault / sc.file).unlink(missing_ok=True)
+        self.store.db.execute("DELETE FROM scenario_runs WHERE name=?", (sc.id,))
+        self._sig = None

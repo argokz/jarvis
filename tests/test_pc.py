@@ -332,3 +332,16 @@ def test_pc_control_flag(monkeypatch):
     for raw, want in (("", False), ("0", False), ("1", True), ("true", True), ("Yes", True)):
         monkeypatch.setenv("JARVIS_PC_CONTROL", raw)
         assert Settings().pc_control is want
+
+
+async def test_media_seek_and_restart_in_a_browser_go_through_mpris_seek():
+    sh = Shell(players={CHROME: ("Playing", META), VLC: ("Paused", "{}")})
+    box = pc.PC(sh)
+    assert await box.call("pc_media", {"action": "seek", "seconds": -10}) == "Выполнено: chromium"
+    assert sh.cmds[-1][4] == CHROME and sh.cmds[-1][8:] == ("org.mpris.MediaPlayer2.Player.Seek", "--", "-10000000")
+    assert await box.media("restart") == "Выполнено: chromium"
+    assert sh.cmds[-1][8:] == ("org.mpris.MediaPlayer2.Player.Seek", "--", str(-10 ** 12))   # до начала — обрежет нулём
+    for bad in (None, 0, "много"):
+        with pytest.raises(pc.PCError, match="seconds"):
+            await box.media("seek", bad)
+    assert {"seek", "restart"} <= set(pc.MEDIA_TOOL["input_schema"]["properties"]["action"]["enum"])

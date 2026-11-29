@@ -29,6 +29,29 @@ def words(text: str) -> list[str]:
     return re.findall(r"[a-zа-я0-9]+", text.lower().replace("ё", "е"))
 
 
+MIC_QUIET = 0.05  # тише 5 % голосовой клиент почти ничего не слышит
+
+
+def parse_volume(out: str) -> dict | None:
+    """Вывод «wpctl get-volume»: «Volume: 0.25» или «Volume: 0.00 [MUTED]»."""
+    m = re.search(r"Volume:\s*([0-9.]+)(.*)", out)
+    if not m:
+        return None
+    return {"volume": float(m.group(1)), "muted": "MUTED" in m.group(2)}
+
+
+async def system_mic() -> dict | None:
+    """Громкость и выключатель микрофона по умолчанию на этом компьютере (PipeWire). None — узнать нельзя."""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "wpctl", "get-volume", "@DEFAULT_AUDIO_SOURCE@",
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        out, _ = await asyncio.wait_for(proc.communicate(), 1.5)
+    except (OSError, asyncio.TimeoutError):
+        return None
+    return parse_volume(out.decode(errors="replace")) if proc.returncode == 0 else None
+
+
 def feature(id: str, title: str, state: str, note: str = "", hint: str = "", tries=()) -> dict:
     return {"id": id, "title": title, "state": state, "note": note, "hint": hint, "tries": list(tries)}
 
@@ -39,8 +62,10 @@ def try_(text: str, via: str = "fast", effect: str = "") -> dict:
 
 class Status:
     def __init__(self, settings, store, speech, home, tunes, scenarios, scheduler, voice, notifier, web=None,
-                 client: httpx.AsyncClient | None = None, env=os.getenv, clock=time.time, backup=None):
+                 client: httpx.AsyncClient | None = None, env=os.getenv, clock=time.time, backup=None,
+                 mic=system_mic):
         self.backup = backup
+        self._mic = mic  # async () -> {"volume", "muted"} | None: системный микрофон этого компьютера
         self.s, self.store, self.speech, self.home, self.tunes = settings, store, speech, home, tunes
         self.scenarios, self.scheduler, self.voice, self.notifier, self.web = scenarios, scheduler, voice, notifier, web
         self._client = client or httpx.AsyncClient(timeout=PROBE_TIMEOUT)
@@ -72,6 +97,12 @@ class Status:
             return feature("voice", "Голос", "down", f"Не отвечает {dead}.",
                            "Запустите службы jarvis-stt и jarvis-tts (на этом ПК — кнопками ниже).")
         voice = f", голос {sp.tts_voice}" if sp.tts_voice else ""
+        mic = await self._mic() if mics else None
+        if mic and (mic["muted"] or mic["volume"] < MIC_QUIET):
+            why = "выключен" if mic["muted"] else f"на громкости {round(mic['volume'] * 100)} %"
+            return feature("voice", "Голос", "down", f"Микрофон этого компьютера {why} в системе — имя не слышно.",
+                           "Включите микрофон в настройках звука (или клавишей выключения микрофона) "
+                           "и поставьте громкость 50–70 %.", tries=tries)
         return feature("voice", "Голос", "ready", f"Свои серверы речи отвечают{voice}; {heard}. {aloud}", tries=tries)
 
     async def _home(self) -> dict:
@@ -108,6 +139,14 @@ class Status:
                 try_("Открой сайт wikipedia.org", effect="откроется вкладка в браузере")]))
         else:
             out.append(feature("pc", "Компьютер: громкость, плееры, сайты", "off", hint="JARVIS_PC_CONTROL=1 в .env."))
+
+        if s.weather_place:
+            out.append(feature("weather", "Погода и сводка дня", "ready",
+                               f"Город: {s.weather_place}. Сводку по утрам даёт сценарий с шагом «brief».", tries=[
+                                   try_("Какая погода сейчас?"), try_("Нужен ли завтра зонт?")]))
+        else:
+            out.append(feature("weather", "Погода и сводка дня", "setup",
+                               hint="Укажите город: «Настройки» → «Настройки ядра» → «Город для погоды»."))
 
         tunes = self.tunes
         if tunes is not None and tunes.available:
@@ -190,7 +229,8 @@ class Status:
             "name": self.s.assistant_name,
             "wake": list(self.voice.wake.phrases) if self.voice and self.voice.wake else [],
             "mics": len(self.voice.sessions) if self.voice else 0,
-            "spent_today": {"usd": spent, "turns": turns},  # агент и быстрая модель вместе
+            # агент и быстрая модель вместе; cap — дневной потолок (0 — без потолка)
+            "spent_today": {"usd": spent, "turns": turns, "cap": self.s.daily_budget_usd},
             "features": features,
         }
 
@@ -242,7 +282,7 @@ class Watch:
             if self.bus is not None:  # приложение покажет полосу, даже если уведомления не настроены
                 self.bus.publish({"type": "health", "text": text})
             if self.notifier is not None and self.notifier.available:
-                await self.notifier.send(text, title="Jarvis: состояние")
+                await self.notifier.send(text, title="Jarvis: состояние", private=False)
         return said
 
     async def run(self) -> None:

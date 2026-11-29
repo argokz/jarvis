@@ -11,6 +11,9 @@ DEFAULT = ("джарвис",)
 # Слова перед обращением, которые в команду не входят: «эй, Джарвис», «слушай, Джарвис».
 FILLER = frozenset({"эй", "хей", "ок", "окей", "слушай", "послушай", "привет", "ну", "а", "и", "hey", "ok", "okay"})
 MAX_BEFORE = 2  # «скажи, Джарвис, который час» — обращение; имя в середине длинной чужой фразы — нет
+# «Включи кондиционер на двадцать два градуса, Джарвис» — обращение; длинная фраза из телевизора или
+# разговора, которая лишь кончается на имя («…и тогда Джарвис»), — нет.
+MAX_AT_END = 7
 _TRIM = " \t\n,.!?…:;—–-«»\"'"
 
 
@@ -54,6 +57,17 @@ def parse(raw: str) -> list[str]:
     return [p.strip() for p in raw.replace(";", ",").split(",") if words(p)]
 
 
+# «Клод, хватит» во время ответа: остановить и замолчать, нового вопроса нет
+STOP = frozenset({"хватит", "стоп", "замолчи", "замолчите", "помолчи", "тихо", "тише", "достаточно", "остановись",
+                  "перестань", "прекрати", "отмена", "отбой", "stop"})
+
+
+def is_stop(command: str) -> bool:
+    """Команда — «хватит»: по первому слову (за ним в записи может идти эхо ответа)."""
+    first = words(command)[:1]
+    return bool(first) and first[0] in STOP
+
+
 class WakeWords:
     def __init__(self, phrases=DEFAULT):
         self.phrases = [p.strip() for p in phrases if words(p)]
@@ -71,7 +85,35 @@ class WakeWords:
                 head = text[before[0][1]:found[i][1]].strip(_TRIM) if before else ""
                 tail = text[part[-1][2]:].lstrip(_TRIM).rstrip()
                 if not re.search(r"\w", tail):
-                    return head            # «включи свет, Джарвис» или просто «Джарвис»
+                    # «включи свет, Джарвис» или просто «Джарвис»
+                    return head if len(before) <= MAX_AT_END else None
                 if len(before) <= MAX_BEFORE:
                     return f"{head} {tail}".strip()
         return None
+
+    def _hits(self, found: list) -> list[tuple[int, int]]:
+        """(с какого слова, сколько слов) — все места, где звучит обращение."""
+        return [(i, len(phrase)) for i in range(len(found)) for phrase in self._tokens
+                if len(found[i:i + len(phrase)]) == len(phrase)
+                and all(close(w[0], p) for w, p in zip(found[i:i + len(phrase)], phrase))]
+
+    def mentions(self, text: str) -> bool:
+        """Есть ли имя где угодно в тексте."""
+        return bool(self._hits([(m.group().lower().replace("ё", "е"), m.start(), m.end())
+                                for m in re.finditer(r"\w+", text)]))
+
+    def barge(self, heard: str, said: str) -> str | None:
+        """Фраза, записанная, пока звучал ответ: в ней и эхо ответа, и, может быть, обращение.
+
+        None — не обращались (или имя есть в самом ответе: его эхо от обращения не отличить);
+        иначе — то, что сказано после последнего имени («» — только позвали).
+        """
+        if self.mentions(said):
+            return None
+        found = [(m.group().lower().replace("ё", "е"), m.start(), m.end()) for m in re.finditer(r"\w+", heard)]
+        hits = self._hits(found)
+        if not hits:
+            return None
+        i, n = hits[-1]
+        return heard[found[i + n - 1][2]:].lstrip(_TRIM).rstrip()
+
