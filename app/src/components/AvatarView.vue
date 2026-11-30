@@ -37,7 +37,11 @@ const hearing = computed(() => state.avatar.mics > 0);
 // без кнопки в этом окне и голосовой клиент компьютера — два уха на одну комнату: ответ прозвучит дважды
 const twoEars = computed(() => state.handsfree.on && hearing.value && desktop.present);
 const HF_TEXT: Record<string, string> = {
-  passive: "", checking: "Слышу…", command: "Слушаю команду…", answering: "", followup: "Можно продолжить без имени",
+  passive: "",
+  checking: "Слышу…",
+  command: "Слушаю команду…",
+  answering: "Говорю — позовите по имени, чтобы перебить",
+  followup: "Можно продолжить без имени",
 };
 const hfHint = computed(() => (state.handsfree.mode === "passive" ? `Скажите «${name.value}» — и команду` : HF_TEXT[state.handsfree.mode] ?? ""));
 const stopService = () => serviceAction("jarvis-voice", "disable");
@@ -83,6 +87,7 @@ const enableMic = () => serviceAction("jarvis-voice", "enable");
   <div class="avatar" :class="view.mood">
     <header data-tauri-drag-region>
       <strong data-tauri-drag-region>{{ name }}</strong>
+      <span v-if="state.deviceRoom" class="small muted" title="Привязанная комната устройства">📍 {{ state.deviceRoom }}</span>
       <span class="status" :class="state.status" :title="state.status === 'online' ? 'Ядро на связи' : 'Нет связи с ядром'"><i></i></span>
       <button v-if="desktop.present" class="small" @click="desktop.openMain()">Открыть всё</button>
     </header>

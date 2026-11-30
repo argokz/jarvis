@@ -8,6 +8,7 @@ import type { AccessList, Invite, Role } from "../lib/api";
 import { api, state } from "../lib/state";
 import { time } from "../lib/format";
 import { inviteBase, inviteLink } from "../lib/invite";
+import { qrSvg } from "../lib/qr";
 
 const BASE_KEY = "jarvis.invite_base";
 function savedBase(): string {
@@ -27,6 +28,7 @@ function saveBase() {
   }
 }
 const link = computed(() => (invite.value && base.value.trim() ? inviteLink(base.value.trim(), invite.value.code) : ""));
+const qr = computed(() => (link.value ? qrSvg(link.value) : null));
 const copied = ref(false);
 async function copy() {
   try {
@@ -125,9 +127,17 @@ onUnmounted(() => clearInterval(tick));
         Адрес ядра для других устройств
         <input v-model="base" placeholder="https://имя-пк.tailnet.ts.net" inputmode="url" @change="saveBase" />
       </label>
-      <div v-if="link" class="link">
-        <code class="url">{{ link }}</code>
-        <button class="small" @click="copy">{{ copied ? "Скопировано" : "Копировать ссылку" }}</button>
+      <div v-if="link" class="link-wrap">
+        <div v-if="qr" class="qr-box" title="Наведите камеру телефона для входа">
+          <svg :viewBox="qr.viewBox" width="164" height="164" role="img" aria-label="QR-код для входа с телефона">
+            <rect width="100%" height="100%" fill="#ffffff" />
+            <path :d="qr.path" fill="#000000" />
+          </svg>
+        </div>
+        <div class="link">
+          <code class="url">{{ link }}</code>
+          <button class="small" @click="copy">{{ copied ? "Скопировано" : "Копировать ссылку" }}</button>
+        </div>
       </div>
       <div v-else class="small muted">Укажите адрес, по которому ядро видно с телефона (Tailscale: README, «Доступ с
         телефона»), — появится ссылка для входа в одно касание.</div>
@@ -168,6 +178,8 @@ select { font: inherit; color: inherit; background: var(--surface); border: 1px 
 button.danger { color: var(--danger); }
 code { font-size: 12px; overflow-wrap: anywhere; }
 .base { display: flex; flex-direction: column; gap: 4px; }
-.link { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.link-wrap { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+.qr-box { padding: 6px; border-radius: 10px; background: #ffffff; border: 1px solid var(--line); line-height: 0; }
+.link { flex: 1; min-width: 200px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .url { flex: 1; min-width: 200px; user-select: all; }
 </style>

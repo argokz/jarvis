@@ -575,6 +575,27 @@ class Station:
             "entity_id": await self.find(), "media_content_id": command, "media_content_type": "command"})
         return command
 
+    SERVICES = {
+        "play": "media_play", "pause": "media_pause", "toggle": "media_play_pause", "next": "media_next_track",
+        "previous": "media_previous_track", "stop": "media_stop", "vol_up": "volume_up", "vol_down": "volume_down",
+    }
+    SAID = {
+        "play": "Станция: продолжаю.", "pause": "Станция: пауза.", "toggle": "Станция: пауза/продолжить.",
+        "next": "Станция: следующий трек.", "previous": "Станция: предыдущий трек.", "stop": "Станция: остановлено.",
+        "vol_up": "Станция: громче.", "vol_down": "Станция: тише.",
+    }
+
+    async def state(self) -> dict:
+        """Состояние плеера Станции из Home Assistant: state и attributes (media_title, media_artist…)."""
+        return await self._request("GET", f"/api/states/{await self.find()}") or {}
+
+    async def control(self, action: str) -> str:
+        service = self.SERVICES.get(action)
+        if service is None:
+            raise MusicError(f"неизвестное действие: {action}")
+        await self._request("POST", f"/api/services/media_player/{service}", json={"entity_id": await self.find()})
+        return self.SAID[action]
+
 
 # --- всё вместе -----------------------------------------------------------------------------
 

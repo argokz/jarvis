@@ -286,6 +286,25 @@ export interface BrowserTabsReport {
   mode: "extension" | "cdp" | "basic";
   tabs: BrowserTab[];
 }
+export interface BrowserTabRead {
+  ok: boolean;
+  mode: string;
+  id: string;
+  title: string;
+  url: string;
+  selection: string;
+  text: string;
+}
+export interface TabSession {
+  name: string;
+  saved_at: number;
+  tabs: { title: string; url: string }[];
+}
+export interface HotkeyStatus {
+  supported: boolean;
+  configured: boolean;
+  binding: string;
+}
 export interface RunningApp {
   key: string;
   name: string;
@@ -333,6 +352,7 @@ export interface PcTelemetry {
   mic_apps?: string[];
   camera_busy?: boolean;
   sinks?: PcSink[];
+  call?: { pause_enabled: boolean; sensors_enabled: boolean; in_call: boolean; reason: string; since: number; paused: string[] };
 }
 export interface ActiveTasks {
   agent_busy: boolean;
@@ -344,6 +364,19 @@ export interface VaultHit {
   title: string;
   score: number;
   snippet: string;
+}
+export interface VaultNoteItem {
+  path: string;
+  title: string;
+  folder: string;
+  size: number;
+  mtime: number;
+}
+export interface VaultNote {
+  path: string;
+  title: string;
+  content: string;
+  mtime: number;
 }
 /** owner — владелец; resident — жилец: весь дом и сценарии; simple — крупные плитки открытого. */
 export type Role = "owner" | "resident" | "simple";
@@ -554,8 +587,19 @@ export class Api {
   pcSetSink = (sink_id: string) => this.post<{ ok: boolean; text: string }>("/pc/audio-output", { sink_id });
   pcPower = (action: "lock" | "suspend") => this.post<{ ok: boolean; text: string }>("/pc/power", { action });
   pcTabs = () => this.req<BrowserTabsReport>("/pc/tabs");
-  pcTabAct = (body: { action: "open" | "close" | "activate" | "reload"; url?: string; tab_id?: string; query?: string }) =>
-    this.post<Record<string, unknown>>("/pc/tabs", body);
+  pcTabSessions = () => this.req<TabSession[]>("/pc/tabs/sessions");
+  pcTabAct = (body: {
+    action: "open" | "close" | "activate" | "reload" | "read" | "save_session" | "restore_session" | "delete_session";
+    url?: string;
+    tab_id?: string;
+    query?: string;
+    session?: string;
+    close_saved?: boolean;
+  }) => this.post<Record<string, unknown>>("/pc/tabs", body);
+  pcHotkey = () => this.req<HotkeyStatus>("/pc/hotkey");
+  pcSetHotkey = (binding = "<Super>j") =>
+    this.post<{ ok: boolean; binding: string; command: string }>("/pc/hotkey", { binding });
+  pcScreenshot = () => this.post<ChatAttachment>("/pc/screenshot");
   pcRunningApps = (q = "") => this.req<RunningApp[]>(`/pc/apps?${new URLSearchParams({ kind: "running", q })}`);
   pcInstalledApps = (q = "") => this.req<InstalledApp[]>(`/pc/apps?${new URLSearchParams({ kind: "installed", q })}`);
   pcAppAct = (action: "launch" | "close", query: string) =>
@@ -578,6 +622,15 @@ export class Api {
     this.post<TerminalSearchResult>("/pc/terminal-search", { kind, query, path });
   vaultSearch = (q: string, limit = 8) =>
     this.req<VaultHit[]>(`/vault/search?${new URLSearchParams({ q, limit: String(limit) })}`);
+  vaultNotes = (folder = "", limit = 80) =>
+    this.req<VaultNoteItem[]>(`/vault/notes?${new URLSearchParams({ folder, limit: String(limit) })}`);
+  vaultNote = (path: string) =>
+    this.req<VaultNote>(`/vault/note?${new URLSearchParams({ path })}`);
+  vaultSaveNote = (path: string, content: string) =>
+    this.req<{ ok: boolean; path: string; title: string; mtime: number }>("/vault/note", {
+      method: "PUT",
+      body: JSON.stringify({ path, content }),
+    });
   memoryDigest = () =>
     this.post<{ ok: boolean; file: string; turns: number; spent_usd: number; summary: string }>("/memory/digest");
   speechCheck = () => this.req<SpeechCheck>("/status/speech", { method: "POST" });

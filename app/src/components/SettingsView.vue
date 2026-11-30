@@ -1,8 +1,10 @@
 <script setup lang="ts">
-import { reactive, ref } from "vue";
+import { computed, reactive, ref } from "vue";
 import { Api } from "../lib/api";
 import { desktop } from "../lib/desktop";
-import { adoptLocal, connect, newSession, setStealthNotify, setTheme, signOut, state, updateConn } from "../lib/state";
+import {
+  adoptLocal, connect, newSession, setDeviceRoom, setStealthNotify, setTheme, signOut, state, updateConn,
+} from "../lib/state";
 import type { ThemeMode } from "../lib/tokens";
 import AccessView from "./AccessView.vue";
 import CodeSettings from "./CodeSettings.vue";
@@ -21,6 +23,10 @@ const THEMES: { id: ThemeMode; label: string; icon: IconName }[] = [
   { id: "light", label: "Светлая", icon: "sun" },
   { id: "auto", label: "Системная", icon: "auto" },
 ];
+const roomSuggestions = computed(() => {
+  const fromHome = (state.home?.areas ?? []).filter(Boolean);
+  return [...new Set([...fromHome, "Кабинет", "Гостиная", "Спальня", "Кухня", "Прихожая"])];
+});
 
 async function save() {
   busy.value = true;
@@ -77,6 +83,19 @@ async function reset() {
           @change="setStealthNotify(($event.target as HTMLInputElement).checked)"
         />
         <span>Не разворачивать окно поверх экрана на будильник и подтверждение (показывать системное уведомление)</span>
+      </label>
+      <label>
+        <span>Комната этого устройства (для голосовых команд без названия комнаты)</span>
+        <input
+          :value="state.deviceRoom"
+          list="jarvis-room-options"
+          placeholder="Например: Кабинет, Гостиная, Спальня (пусто — не привязано)"
+          maxlength="60"
+          @change="setDeviceRoom(($event.target as HTMLInputElement).value)"
+        />
+        <datalist id="jarvis-room-options">
+          <option v-for="r in roomSuggestions" :key="r" :value="r" />
+        </datalist>
       </label>
     </div>
 

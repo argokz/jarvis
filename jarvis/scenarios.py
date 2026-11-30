@@ -430,7 +430,7 @@ def describe(sc: Scenario) -> str:
 class Scenarios:
     def __init__(self, vault: Path, store, home=None, computer=None, scheduler=None, brain=None, notifier=None,
                  confirm=None, clock=time.time, user: str = "owner", tunes=None, sky=None, tv=None,
-                 calendars=None, mode_fn=lambda: "normal"):
+                 calendars=None, mode_fn=lambda: "normal", mailbox=None):
         self.vault, self.store, self.user, self.clock = vault, store, user, clock
         self.home, self.computer, self.scheduler, self.brain = home, computer, scheduler, brain
         self.notifier, self.confirm = notifier, confirm
@@ -438,6 +438,7 @@ class Scenarios:
         self.sky = sky         # weather.Weather или None
         self.tv = tv           # tv.TV или None
         self.calendars = calendars
+        self.mailbox = mailbox
         self.mode_fn = mode_fn
         self.announce = None   # async fn(фраза) -> bool: произнести на голосовых клиентах; False — некому
         self.journal = None    # fn(строка): дневной журнал в vault
@@ -639,6 +640,11 @@ class Scenarios:
             if active_proj:
                 names = ", ".join(str(p.get("title") or p.get("name") or p.get("id")) for p in active_proj[:3])
                 parts.append(f"Активных проектов: {len(active_proj)} ({names}).")
+        if self.mailbox is not None and getattr(self.mailbox, "enabled", False):
+            with contextlib.suppress(Exception):
+                mail_line = await self.mailbox.brief_unread()
+                if mail_line:
+                    parts.append(mail_line)
         return " ".join(parts)
 
     async def execute(self, sc: Scenario, channel: str, agent: bool = False) -> str:

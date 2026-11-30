@@ -24,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import configparser
 import contextlib
+import html
 import json
 import os
 import re
@@ -105,14 +106,25 @@ TABS_TOOL = {
     "description": "Управление вкладками браузера на компьютере. action: list — показать открытые вкладки; "
                    "open — открыть новую вкладку с адресом url; close — закрыть вкладку по tab_id или по совпадению "
                    "query с названием/адресом сайта (например, «youtube», «маркет»); activate — переключиться на "
-                   "вкладку по tab_id или query; reload — обновить вкладку.",
+                   "вкладку по tab_id или query; reload — обновить вкладку; read — прочитать текст открытой вкладки "
+                   "(активной или по tab_id / query / url) для пересказа или перевода; sessions — показать сохранённые "
+                   "рабочие сессии вкладок; save_session — сохранить текущие вкладки под именем session (close_saved=true "
+                   "сразу закроет их); restore_session — открыть все вкладки из сессии session; delete_session — удалить сессию.",
     "input_schema": {
         "type": "object",
         "properties": {
-            "action": {"type": "string", "enum": ["list", "open", "close", "activate", "reload"]},
+            "action": {
+                "type": "string",
+                "enum": [
+                    "list", "open", "close", "activate", "reload", "read",
+                    "sessions", "save_session", "restore_session", "delete_session",
+                ],
+            },
             "url": {"type": "string"},
             "tab_id": {"type": "string"},
             "query": {"type": "string"},
+            "session": {"type": "string"},
+            "close_saved": {"type": "boolean"},
         },
         "required": ["action"],
     },
@@ -182,7 +194,7 @@ TERMINAL_SEARCH_TOOL = {
 
 TOOLS = [TABS_TOOL, APPS_TOOL, SERVICES_TOOL, TERMINAL_SEARCH_TOOL]
 READ_ACTIONS = {
-    "pc_browser_tabs": frozenset({"list"}),
+    "pc_browser_tabs": frozenset({"list", "read", "sessions"}),
     "pc_apps": frozenset({"running", "installed"}),
     "pc_services": frozenset({"list", "logs"}),
     "pc_terminal_search": frozenset({"processes", "ports", "text", "files", "logs"}),
@@ -320,12 +332,14 @@ class Workstation:
         opener=files.open_path,
         runner=_exec,
         confirm=None,
+        sessions_file: Path | None = None,
     ):
         self.search_roots = search_roots
         self.cdp_url = (cdp_url or os.getenv("JARVIS_CDP_URL", "http://127.0.0.1:9222")).rstrip("/")
         self._open = opener
         self._exec = runner
         self.confirm = confirm  # Confirmations для опасных действий от имени модели
+        self.sessions_file = sessions_file or (Path.home() / ".local" / "share" / "jarvis" / "tab_sessions.json")
         self.bridge = BrowserBridge()
         self._desktop_cache: tuple[float, list[dict]] | None = None
         self._cdp_ws: Any = None
@@ -334,7 +348,7 @@ class Workstation:
 
     # ── 1. Вкладки браузера ──────────────────────────────────────────────────
 
-    async def _cdp_ws_call(self, method: str, params: dict | None = None) -> dict | None:
+    async def _cdp_ws_call(self, method: str, params: dict | None = None, session_id: str = "") -> dict | None:
         """Официальный мост Chrome 146+ через ~/.config/google-chrome/DevToolsActivePort (chrome://inspect/#remote-debugging)."""
         port_file = Path.home() / ".config" / "google-chrome" / "DevToolsActivePort"
         if not port_file.is_file():
@@ -352,8 +366,11 @@ class Workstation:
                     return None
             self._cdp_seq += 1
             req_id = self._cdp_seq
+            frame: dict[str, Any] = {"id": req_id, "method": method, "params": params or {}}
+            if session_id:
+                frame["sessionId"] = session_id
             try:
-                await self._cdp_ws.send(json.dumps({"id": req_id, "method": method, "params": params or {}}))
+                await self._cdp_ws.send(json.dumps(frame))
                 while True:
                     raw = await asyncio.wait_for(self._cdp_ws.recv(), timeout=5.0)
                     msg = json.loads(raw)
@@ -499,6 +516,218 @@ class Workstation:
                     await client.get(f"{self.cdp_url}/json/activate/{target['id']}")
             return {"ok": True, "tab": target["title"] or target["url"]}
         raise WorkstationError("переключение между вкладками требует подключённого расширения extensions/jarvis-tabs")
+
+    @staticmethod
+    def _html_to_text(raw_html: str) -> tuple[str, str]:
+        title_m = re.search(r"<title[^>]*>(.*?)</title>", raw_html, flags=re.I | re.S)
+        title = html.unescape(re.sub(r"\s+", " ", title_m.group(1)).strip()) if title_m else ""
+        cleaned = re.sub(r"<(script|style|noscript|svg|title)[^>]*>.*?</\1>", " ", raw_html, flags=re.I | re.S)
+        cleaned = re.sub(r"</?(p|div|br|li|h[1-6]|tr|article|section)[^>]*>", "\n", cleaned, flags=re.I)
+        cleaned = re.sub(r"<[^>]+>", " ", cleaned)
+        text = html.unescape(cleaned)
+        lines = [" ".join(line.split()) for line in text.splitlines()]
+        body = "\n".join(line for line in lines if line)
+        return title[:200], body[:12000]
+
+    async def read_tab(self, tab_id: str = "", query: str = "", url: str = "") -> dict:
+        """Прочитать содержимое открытой вкладки (через расширение, CDP или загрузку публичного URL)."""
+        info = await self.list_tabs()
+        matched = self._match_tabs(info["tabs"], tab_id, query) if (tab_id.strip() or query.strip()) else []
+        target = matched[0] if matched else next((t for t in info["tabs"] if t.get("active")), (info["tabs"][0] if info["tabs"] else None))
+
+        if info["mode"] == "extension":
+            tid = int(target["id"]) if target and str(target.get("id", "")).isdigit() else 0
+            data = await self.bridge.command("read", tab_id=tid)
+            if isinstance(data, dict) and (data.get("text") or data.get("title")):
+                return {
+                    "ok": True,
+                    "mode": "extension",
+                    "id": str(data.get("id", tid or "")),
+                    "title": str(data.get("title") or ""),
+                    "url": str(data.get("url") or ""),
+                    "selection": str(data.get("selection") or ""),
+                    "text": str(data.get("text") or "")[:12000],
+                }
+
+        if info["mode"] == "cdp" and target and self._cdp_ws is not None:
+            attached = await self._cdp_ws_call("Target.attachToTarget", {"targetId": target["id"], "flatten": True})
+            sid = str((attached or {}).get("sessionId") or "")
+            if sid:
+                try:
+                    ev = await self._cdp_ws_call(
+                        "Runtime.evaluate",
+                        {
+                            "expression": "JSON.stringify({title: document.title, url: location.href, text: (document.body && document.body.innerText || '').slice(0, 12000)})",
+                            "returnByValue": True,
+                        },
+                        session_id=sid,
+                    )
+                    val = ((ev or {}).get("result") or {}).get("value")
+                    if isinstance(val, str):
+                        parsed = json.loads(val)
+                        return {
+                            "ok": True,
+                            "mode": "cdp",
+                            "id": str(target["id"]),
+                            "title": str(parsed.get("title") or target.get("title") or ""),
+                            "url": str(parsed.get("url") or target.get("url") or ""),
+                            "selection": "",
+                            "text": str(parsed.get("text") or "")[:12000],
+                        }
+                finally:
+                    with contextlib.suppress(Exception):
+                        await self._cdp_ws_call("Target.detachFromTarget", {"sessionId": sid})
+
+        fallback_url = (url or (target or {}).get("url") or "").strip()
+        if not fallback_url and query.strip().startswith(("http://", "https://")):
+            fallback_url = query.strip()
+        if fallback_url.startswith(("http://", "https://")):
+            try:
+                async with httpx.AsyncClient(timeout=8.0, follow_redirects=True) as client:
+                    resp = await client.get(fallback_url, headers={"User-Agent": "Mozilla/5.0 Jarvis/1.0"})
+                    resp.raise_for_status()
+                title, body = self._html_to_text(resp.text)
+                return {
+                    "ok": True,
+                    "mode": "fetch",
+                    "id": str((target or {}).get("id") or ""),
+                    "title": title or str((target or {}).get("title") or fallback_url),
+                    "url": str(resp.url),
+                    "selection": "",
+                    "text": body,
+                }
+            except httpx.HTTPError as e:
+                raise WorkstationError(f"не удалось прочитать страницу {fallback_url}: {e}") from e
+
+        raise WorkstationError(
+            "не удалось прочитать активную вкладку: подключите расширение extensions/jarvis-tabs в браузере "
+            "или укажите URL страницы."
+        )
+
+    def _load_sessions_raw(self) -> dict[str, dict]:
+        if not self.sessions_file.is_file():
+            return {}
+        try:
+            data = json.loads(self.sessions_file.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _save_sessions_raw(self, data: dict[str, dict]) -> None:
+        self.sessions_file.parent.mkdir(parents=True, exist_ok=True)
+        self.sessions_file.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    def list_tab_sessions(self) -> list[dict]:
+        raw = self._load_sessions_raw()
+        out = [
+            {
+                "name": name,
+                "saved_at": float(item.get("saved_at") or 0),
+                "tabs": [
+                    {"title": str(t.get("title") or ""), "url": str(t.get("url") or "")}
+                    for t in (item.get("tabs") or [])
+                    if isinstance(t, dict) and str(t.get("url") or "").startswith(("http://", "https://"))
+                ],
+            }
+            for name, item in raw.items()
+            if isinstance(item, dict)
+        ]
+        out.sort(key=lambda s: -s["saved_at"])
+        return out
+
+    async def save_tab_session(self, name: str, query: str = "", close_saved: bool = False) -> dict:
+        clean_name = " ".join((name or "").split())[:60]
+        if not clean_name:
+            raise WorkstationError("укажите название сессии вкладок (например, «работа» или «исследование»)")
+        info = await self.list_tabs()
+        source = self._match_tabs(info["tabs"], "", query) if query.strip() else info["tabs"]
+        valid = [
+            t for t in source
+            if str(t.get("url") or "").startswith(("http://", "https://"))
+        ]
+        if not valid:
+            raise WorkstationError("нет открытых http/https вкладок для сохранения в сессию")
+        raw = self._load_sessions_raw()
+        raw[clean_name] = {
+            "saved_at": round(time.time(), 1),
+            "tabs": [{"title": t.get("title") or "", "url": t["url"]} for t in valid[:50]],
+        }
+        self._save_sessions_raw(raw)
+        closed = 0
+        if close_saved and info["mode"] in ("extension", "cdp"):
+            for t in valid:
+                with contextlib.suppress(WorkstationError):
+                    await self.close_tabs(tab_id=str(t["id"]))
+                    closed += 1
+        return {"ok": True, "name": clean_name, "count": len(valid), "closed": closed}
+
+    async def restore_tab_session(self, name: str) -> dict:
+        clean_name = " ".join((name or "").split())
+        raw = self._load_sessions_raw()
+        found = raw.get(clean_name)
+        if found is None:
+            low = clean_name.lower()
+            for k, v in raw.items():
+                if k.lower() == low:
+                    clean_name, found = k, v
+                    break
+        if not isinstance(found, dict) or not found.get("tabs"):
+            raise WorkstationError(f"сессия вкладок «{clean_name}» не найдена")
+        opened = 0
+        for t in found["tabs"][:25]:
+            url = str(t.get("url") or "")
+            if url.startswith(("http://", "https://")):
+                await self.open_tab(url)
+                opened += 1
+        return {"ok": True, "name": clean_name, "opened": opened}
+
+    def delete_tab_session(self, name: str) -> dict:
+        clean_name = " ".join((name or "").split())
+        raw = self._load_sessions_raw()
+        key = next((k for k in raw if k.lower() == clean_name.lower()), "")
+        if not key:
+            raise WorkstationError(f"сессия вкладок «{clean_name}» не найдена")
+        raw.pop(key, None)
+        self._save_sessions_raw(raw)
+        return {"ok": True, "name": key}
+
+    # ── Глобальная горячая клавиша Быстрого окна (GNOME Wayland/X11) ─────────
+
+    async def quick_hotkey_status(self) -> dict:
+        """Проверяет текущую системную комбинацию клавиш для `jarvis-app --quick` в GNOME."""
+        if not shutil.which("gsettings"):
+            return {"supported": False, "configured": False, "binding": ""}
+        base = "org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/jarvis-quick/"
+        rc, out, _ = await self._exec("gsettings", "get", "org.gnome.settings-daemon.plugins.media-keys", "custom-keybindings", check=False)
+        if rc != 0 or "jarvis-quick" not in out:
+            return {"supported": True, "configured": False, "binding": ""}
+        rc_b, bind_raw, _ = await self._exec("gsettings", "get", base, "binding", check=False)
+        binding = bind_raw.strip().strip("'\"") if rc_b == 0 else ""
+        return {"supported": True, "configured": bool(binding), "binding": binding}
+
+    async def setup_quick_hotkey(self, binding: str = "<Super>j", command: str = "") -> dict:
+        """Регистрирует глобальный хоткей GNOME для вызова `jarvis-app --quick`."""
+        clean_bind = binding.strip() or "<Super>j"
+        if not re.fullmatch(r"(?:<[A-Za-z0-9]+>)+[A-Za-z0-9_]+", clean_bind):
+            raise WorkstationError(f"недопустимая комбинация клавиш: {clean_bind}")
+        if not shutil.which("gsettings"):
+            raise WorkstationError("настройка системного хоткея поддерживается в GNOME (не найден gsettings)")
+        cmd = command.strip() or f"{Path.home() / '.local' / 'bin' / 'jarvis-app'} --quick"
+        slot = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/jarvis-quick/"
+        schema = "org.gnome.settings-daemon.plugins.media-keys"
+        entry_schema = f"{schema}.custom-keybinding:{slot}"
+
+        _, raw_list, _ = await self._exec("gsettings", "get", schema, "custom-keybindings", check=False)
+        existing = re.findall(r"'([^']+)'", raw_list)
+        if slot not in existing:
+            existing.append(slot)
+        formatted_list = "[" + ", ".join(f"'{p}'" for p in existing) + "]"
+
+        await self._exec("gsettings", "set", schema, "custom-keybindings", formatted_list)
+        await self._exec("gsettings", "set", entry_schema, "name", "Jarvis — Быстрое окно")
+        await self._exec("gsettings", "set", entry_schema, "command", cmd)
+        await self._exec("gsettings", "set", entry_schema, "binding", clean_bind)
+        return {"ok": True, "binding": clean_bind, "command": cmd}
 
     # ── 2. Приложения ПК (.desktop и процессы пользователя) ──────────────────
 
@@ -1007,7 +1236,40 @@ class Workstation:
                     str(args.get("tab_id") or ""), str(args.get("query") or ""), reload=(act == "reload"),
                 )
                 return ("Обновил вкладку: " if act == "reload" else "Переключил на вкладку: ") + r["tab"]
-            raise WorkstationError("pc_browser_tabs: action должен быть list, open, close, activate или reload")
+            if act == "read":
+                r = await self.read_tab(
+                    str(args.get("tab_id") or ""), str(args.get("query") or ""), str(args.get("url") or ""),
+                )
+                head = f"Вкладка: {r['title'] or '(без заголовка)'}\nURL: {r['url']}\n"
+                if r.get("selection"):
+                    head += f"\nВыделенный фрагмент:\n{r['selection']}\n"
+                body = r.get("text") or "(текст на странице пуст или недоступен)"
+                return head + "\nТекст страницы:\n" + body[:8000]
+            if act == "sessions":
+                items = self.list_tab_sessions()
+                if not items:
+                    return "Сохранённых сессий вкладок пока нет."
+                return "Сохранённые сессии вкладок:\n" + "\n".join(
+                    f"- {s['name']}: вкладок {len(s['tabs'])}" for s in items
+                )
+            if act == "save_session":
+                r = await self.save_tab_session(
+                    str(args.get("session") or ""),
+                    str(args.get("query") or ""),
+                    bool(args.get("close_saved")),
+                )
+                extra = f", закрыто {r['closed']}" if r["closed"] else ""
+                return f"Сохранил сессию «{r['name']}» (вкладок: {r['count']}{extra})."
+            if act == "restore_session":
+                r = await self.restore_tab_session(str(args.get("session") or ""))
+                return f"Восстановил сессию «{r['name']}» (открыто вкладок: {r['opened']})."
+            if act == "delete_session":
+                r = self.delete_tab_session(str(args.get("session") or ""))
+                return f"Удалил сессию вкладок «{r['name']}»."
+            raise WorkstationError(
+                "pc_browser_tabs: action должен быть list, open, close, activate, reload, read, "
+                "sessions, save_session, restore_session или delete_session"
+            )
 
         if name == "pc_apps":
             act = str(args.get("action") or "running").strip().lower()

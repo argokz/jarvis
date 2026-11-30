@@ -429,8 +429,9 @@ class VoiceService:
         splitter = SentenceSplitter()
         out = asyncio.create_task(sender())
         scene = self.scenarios.match(text) if self.scenarios else None  # фраза сценария — без модели
+        extra = {"room": session.room} if session.room else {}
         source = (self.scenarios.respond(OWNER, scene, "voice", text) if scene
-                  else self.router.respond(OWNER, text, channel="voice"))
+                  else self.router.respond(OWNER, text, channel="voice", **extra))
         try:
             async for chunk in source:
                 if chunk.strip():
@@ -472,6 +473,7 @@ class VoiceSession:
     def __init__(self, ws: WebSocket, service: VoiceService):
         self.ws, self.service = ws, service
         self.turn = 0
+        self.room = ""             # комната устройства («Гостиная», «Спальня») для команд без уточнения комнаты
         self.task: asyncio.Task | None = None
         self.passive_next = False  # клиент предупредил: следующая реплика — без слова активации
         self.quiet_followup = False  # клиент не слушает продолжение, если done пришёл с "followup": false
@@ -533,7 +535,11 @@ class VoiceSession:
                     continue
                 kind = data.get("type")
                 if kind == "text" and str(data.get("text", "")).strip():
+                    if isinstance(data.get("room"), str):
+                        self.room = data["room"].strip()[:60]
                     await self._start(text=str(data["text"]))
+                elif kind == "room":
+                    self.room = str(data.get("room") or "").strip()[:60]
                 elif kind == "cancel":
                     await self._cancel()
                 elif kind == "ping":
@@ -541,6 +547,8 @@ class VoiceSession:
                 elif kind == "warm":  # клиент услышал начало речи: пока человек говорит, греем кэш модели
                     self.service.warm()
                 elif kind == "subscribe":
+                    if isinstance(data.get("room"), str):
+                        self.room = data["room"].strip()[:60]
                     self.quiet_followup = data.get("followup") is True
                     await self.service.subscribe(self)
                 elif kind == "passive":

@@ -1084,4 +1084,60 @@ describe("light theme and markdown", () => {
     expect(describeEntry({ kind: "tool", name: "pc_services", text: '{"action":"restart","unit":"jarvis-stt"}' }).title).toBe("Служба jarvis-stt: restart");
     expect(describeEntry({ kind: "tool", name: "pc_terminal_search", text: '{"kind":"ports","query":"8000"}' }).title).toBe("Поиск в терминале (ports)");
   });
+
+  it("generates valid QR matrices and SVG paths for invite links", async () => {
+    const { qrMatrix, qrSvg } = await import("./qr");
+    const short = qrMatrix("https://pc.ts.net/app/#code=123456");
+    expect(short).not.toBeNull();
+    expect(short!.length).toBeGreaterThanOrEqual(25);
+    expect(short!.length).toBe(short![0].length);
+    // Верхний левый finder pattern 7×7 (рамка чёрная, центр 3×3 чёрный, кольцо внутри белое)
+    expect(short![0][0]).toBe(true);
+    expect(short![0][6]).toBe(true);
+    expect(short![1][1]).toBe(false);
+    expect(short![3][3]).toBe(true);
+    const svg = qrSvg("https://my-home.tail12345.ts.net/app/#server=https%3A%2F%2Fmy-home.tail12345.ts.net&code=987654");
+    expect(svg).not.toBeNull();
+    expect(svg!.path.length).toBeGreaterThan(200);
+    expect(qrMatrix("x".repeat(400))).toBeNull();
+  });
+
+  it("supports HandsFree barge-in and VoiceClient room tagging", async () => {
+    const barged: number[] = [];
+    const hf = new HandsFree({
+      sendPassive: () => {},
+      sendCommand: () => {},
+      sendBarge: (pcm) => barged.push(pcm.length),
+      playing: () => true,
+      chime: () => {},
+    });
+    hf.start();
+    hf.busy(100);
+    expect(hf.mode).toBe("answering");
+    const loud = new Int16Array(320).fill(8000);
+    const quiet = new Int16Array(320);
+    for (let i = 0; i < 30; i++) hf.feed(loud, 200 + i * 20);
+    for (let i = 0; i < 50; i++) hf.feed(quiet, 800 + i * 20);
+    expect(barged.length).toBe(1);
+    hf.barged(true, "хватит", 2000);
+    expect(hf.mode).toBe("passive");
+
+    const sock = new FakeSock();
+    let gotBarge: { command: string; stop: boolean } | null = null;
+    const v = new VoiceClient(
+      () => "ws://x/voice/ws",
+      { barge: (info) => (gotBarge = { command: info.command, stop: info.stop }) },
+      () => sock,
+      () => "tok",
+      () => "Гостиная",
+    );
+    const p = v.connect();
+    sock.onopen?.({});
+    sock.emit({ type: "hello", tts: true, stt: true, sample_rate: 48000, barge: true });
+    await p;
+    expect(JSON.parse(sock.sent[1] as string)).toEqual({ type: "room", room: "Гостиная" });
+    await v.sendText("расскажи сказку");
+    sock.emit({ type: "barge", turn: 1, text: "клод хватит", command: "хватит", stop: true });
+    expect(gotBarge).toEqual({ command: "хватит", stop: true });
+  });
 });

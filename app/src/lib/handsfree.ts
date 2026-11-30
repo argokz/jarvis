@@ -15,6 +15,7 @@ export type Mode = "off" | "passive" | "checking" | "command" | "answering" | "f
 export interface Deps {
   sendPassive(pcm: Int16Array): void;
   sendCommand(pcm: Int16Array): void;
+  sendBarge?(pcm: Int16Array): void;
   playing(): boolean;
   chime(): void;
   onMode?(mode: Mode): void;
@@ -28,6 +29,7 @@ export class HandsFree {
   mode: Mode = "off";
   level = 0; // громкость микрофона для индикатора, 0..1
   private ep = new Endpointer(PASSIVE);
+  private bargeEp = new Endpointer(PASSIVE);
   private deadline = 0; // до какого момента ждать начала команды или продолжения
   private pending: Int16Array | null = null; // фраза, договорённая во время проверки предыдущей
   private quietSince = 0; // когда ассистент замолчал
@@ -40,6 +42,7 @@ export class HandsFree {
     this.deadline = wait ? now + wait : 0;
     this.ep.opts = mode === "passive" || mode === "checking" ? PASSIVE : COMMAND;
     if (mode === "answering" || mode === "off") this.ep.reset();
+    this.bargeEp.reset();
     this.deps.onMode?.(mode);
   }
 
@@ -56,7 +59,14 @@ export class HandsFree {
   feed(frame: Int16Array, now: number): void {
     const { rms } = this.ep.level(frame);
     this.level = Math.min(1, rms * 8);
-    if (this.mode === "off" || this.mode === "answering") return;
+    if (this.mode === "off") return;
+    if (this.mode === "answering") {
+      if (this.deps.sendBarge && this.deps.playing()) {
+        const bev = this.bargeEp.feed(frame);
+        if (bev?.type === "end") this.deps.sendBarge(bev.pcm);
+      }
+      return;
+    }
     const ev = this.ep.feed(frame);
     if (ev?.type === "start" && (this.mode === "command" || this.mode === "followup")) this.deadline = 0; // человек заговорил
     if (ev?.type !== "end") return;
@@ -130,6 +140,21 @@ export class HandsFree {
   /** Человек нажал кнопку 🎙 или задал вопрос текстом: на время ответа слушать не нужно. */
   busy(now: number): void {
     if (this.mode !== "off") this.set("answering", now);
+  }
+
+  /** Ядро подтвердило перебивание по имени во время ответа. */
+  barged(stop: boolean, command: string, now: number): void {
+    if (this.mode === "off") return;
+    this.quietSince = 0;
+    this.pending = null;
+    if (stop) {
+      this.set("passive", now);
+    } else if (!command.trim()) {
+      this.deps.chime();
+      this.set("command", now, COMMAND_WAIT_MS);
+    } else {
+      this.set("answering", now);
+    }
   }
 
   private flush(): void {

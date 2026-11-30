@@ -3,6 +3,12 @@
  * Сервер нумерует ходы по порядку запросов, поэтому n-й отправленный запрос = ход n:
  * всё, что пришло с другим номером, — хвост отменённого ответа, его игнорируем.
  */
+export interface BargeInfo {
+  text: string;
+  command: string;
+  stop: boolean;
+}
+
 export interface VoiceHandlers {
   transcript?(text: string, wake?: boolean): void;
   phrase?(text: string): void;
@@ -10,6 +16,7 @@ export interface VoiceHandlers {
   done?(info?: { followup?: boolean }): void;
   wake?(): void; // фраза без кнопки: прозвучало только имя — ядро ждёт команду
   ignored?(text: string): void; // фраза без кнопки, но к ассистенту не обращались
+  barge?(info: BargeInfo): void; // голосовое перебивание по имени во время речи ассистента
   audio?(pcm: ArrayBuffer, sampleRate: number): void;
   closed?(): void;
 }
@@ -29,6 +36,7 @@ export class VoiceClient {
   sampleRate = 48000;
   tts = false;
   stt = false;
+  bargeSupported = false;
   private ws?: Sock;
   private requests = 0;
   private turn: number | null = null;
@@ -41,6 +49,7 @@ export class VoiceClient {
     private h: VoiceHandlers = {},
     private factory: (url: string) => Sock = (u) => new WebSocket(u) as unknown as Sock,
     private token?: () => string,
+    private room?: () => string,
   ) {}
 
   get busy(): boolean {
@@ -67,6 +76,9 @@ export class VoiceClient {
             this.sampleRate = msg.sample_rate;
             this.tts = msg.tts;
             this.stt = msg.stt;
+            this.bargeSupported = msg.barge === true;
+            const rm = this.room?.()?.trim();
+            if (rm) ws.send(JSON.stringify({ type: "room", room: rm }));
             resolve();
             return;
           }
@@ -113,8 +125,23 @@ export class VoiceClient {
   async sendText(text: string): Promise<void> {
     await this.connect();
     this.cancel();
-    this.ws!.send(JSON.stringify({ type: "text", text }));
+    const rm = this.room?.()?.trim();
+    this.ws!.send(JSON.stringify({ type: "text", text, ...(rm ? { room: rm } : {}) }));
     this.waiting();
+  }
+
+  /** Отправить реплику, пойманную во время речи ассистента: ядро проверит, было ли обращение по имени. */
+  async sendBarge(pcm: Int16Array): Promise<void> {
+    if (!this.bargeSupported || !this.ws || this.ws.readyState !== 1 || this.turn === null) return;
+    this.ws.send(JSON.stringify({ type: "barge", turn: this.turn }));
+    this.ws.send(pcm.buffer.slice(pcm.byteOffset, pcm.byteOffset + pcm.byteLength));
+  }
+
+  /** Обновить привязку микрофона/устройства к комнате на открытом соединении. */
+  setRoom(room: string): void {
+    if (this.ws?.readyState === 1) {
+      this.ws.send(JSON.stringify({ type: "room", room: room.trim() }));
+    }
   }
 
   /** Перебить текущий ответ. */
@@ -135,13 +162,21 @@ export class VoiceClient {
     this.audioTurn = null;
   }
 
-  private onJson(m: { type: string; turn?: number; text?: string; wake?: boolean; followup?: boolean }): void {
+  private onJson(m: {
+    type: string; turn?: number; text?: string; wake?: boolean; followup?: boolean;
+    ignored?: boolean; command?: string; stop?: boolean;
+  }): void {
     if (m.type === "start" || m.type === "pong") return;
     if (m.turn === undefined || m.turn !== this.turn) {
       if (m.type === "audio") this.audioTurn = null;
       return;
     }
     switch (m.type) {
+      case "barge":
+        if (!m.ignored) {
+          this.h.barge?.({ text: m.text ?? "", command: m.command ?? "", stop: m.stop === true });
+        }
+        break;
       case "transcript":
         this.h.transcript?.(m.text ?? "", m.wake === true);
         break;

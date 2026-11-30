@@ -25,6 +25,7 @@ export type Tab = "chat" | "features" | "home" | "tasks" | "scenarios" | "projec
 
 const FAST_KEY = "jarvis.fast";
 const STEALTH_KEY = "jarvis.stealth_notify";
+const ROOM_KEY = "jarvis.device_room";
 const ROLE_KEY = "jarvis.role";
 /** Роль с прошлого запуска: чтобы жилец не видел на миг интерфейс владельца, пока ядро не ответило. */
 function loadRole(): Role | "guest" {
@@ -57,6 +58,13 @@ function loadStealth(): boolean {
     return false;
   }
 }
+function loadDeviceRoom(): string {
+  try {
+    return (localStorage.getItem(ROOM_KEY) ?? "").trim();
+  } catch {
+    return "";
+  }
+}
 
 function alertDesktop(title: string, body: string): void {
   if (!state.stealthNotify) {
@@ -79,6 +87,7 @@ export const state = reactive({
   theme: loadTheme() as ThemeMode,
   mode: "normal" as AssistantMode,
   stealthNotify: loadStealth(),
+  deviceRoom: loadDeviceRoom(),
   tab: "chat" as Tab,
   // кто подключён: владелец, жилец, простой профиль; guest — токена нет или его не приняли: экран входа
   role: loadRole() as Role | "guest",
@@ -253,9 +262,21 @@ const voice = new VoiceClient(
       };
       wait();
     },
+    barge: ({ command, stop }) => {
+      player.stop();
+      voice.cancel();
+      hands.barged(stop, command, Date.now());
+      resetVoice();
+      if (!stop && command.trim()) {
+        state.voice.transcript = command;
+        state.voice.phase = "thinking";
+        void voice.sendText(command).catch(handsFailed);
+      }
+    },
   },
   undefined,
   () => state.conn.token,
+  () => state.deviceRoom,
 );
 
 // --- разговор без кнопки -------------------------------------------------------------------------
@@ -274,6 +295,7 @@ const hands = new HandsFree({
     state.voice.phase = "thinking";
     void voice.sendAudio(pcm).catch(handsFailed);
   },
+  sendBarge: (pcm) => void voice.sendBarge(pcm).catch(() => {}),
   playing: () => player.playing,
   chime: () => player.chime(),
   onMode: (mode) => (state.handsfree.mode = mode),
@@ -469,6 +491,18 @@ export async function setStealthNotify(on: boolean): Promise<void> {
   state.stealthNotify = on;
   try {
     localStorage.setItem(STEALTH_KEY, on ? "1" : "0");
+  } catch {
+    /* не критично */
+  }
+}
+
+export function setDeviceRoom(room: string): void {
+  const clean = room.trim().slice(0, 60);
+  state.deviceRoom = clean;
+  voice.setRoom(clean);
+  try {
+    if (clean) localStorage.setItem(ROOM_KEY, clean);
+    else localStorage.removeItem(ROOM_KEY);
   } catch {
     /* не критично */
   }
@@ -677,7 +711,16 @@ export async function setAutostart(on: boolean): Promise<void> {
  */
 export async function adoptLocal(force = false): Promise<boolean> {
   const local = await desktop.localConn();
-  if (!local?.token || (!force && storedElsewhere(local))) return false;
+  if (!local?.token || (!force && storedElsewhere(local))) {
+    if (!force && !state.conn.token && state.conn.server && desktop.present) {
+      const saved = await desktop.keyringLoad();
+      if (saved) {
+        state.conn = { server: state.conn.server, token: saved };
+        return true;
+      }
+    }
+    return false;
+  }
   state.conn = local;
   forgetConn();
   return true;
@@ -756,6 +799,7 @@ export function signOut(): void {
   voice.close();
   state.conn = { server: state.conn.server, token: "" };
   saveConn(state.conn);
+  if (desktop.present) void desktop.keyringClear();
   setRole("guest");
 }
 
@@ -801,8 +845,16 @@ export async function callHelp(): Promise<string> {
 }
 
 export function updateConn(c: Conn): void {
-  state.conn = { server: c.server.trim(), token: c.token.trim() };
-  saveConn(state.conn);
+  const next = { server: c.server.trim(), token: c.token.trim() };
+  state.conn = next;
+  if (desktop.present && next.token) {
+    void desktop.keyringSave(next.token).then((stored) => {
+      // Если системный Keyring ОС сохранил токен — в localStorage держим только адрес сервера
+      saveConn(stored ? { server: next.server, token: "" } : next);
+    });
+  } else {
+    saveConn(next);
+  }
   voice.close();
   connect();
 }

@@ -47,6 +47,9 @@ export class Desktop {
 
   /** Адрес ядра и токен из .env этого ПК; null, если оболочка их не нашла. */
   localConn = () => this.call<Conn | null>("local_conn", undefined, null);
+  keyringSave = (token: string) => this.call<boolean>("keyring_save", { token }, false);
+  keyringLoad = () => this.call<string | null>("keyring_load", undefined, null);
+  keyringClear = () => this.call<boolean>("keyring_clear", undefined, false);
   services = () => this.call<Service[]>("services", undefined, []);
   showWindow = () => this.call<null>("show_window", undefined, null);
   /** Показать главное окно (из быстрого окна) и спрятать быстрое. */

@@ -199,6 +199,9 @@ function toggle(s: Service) {
           <div class="pc-badges">
             <span v-if="state.pcTelemetry?.mic_busy" class="badge setup" :title="state.pcTelemetry.mic_apps?.join(', ')">🎙 микрофон занят</span>
             <span v-if="state.pcTelemetry?.camera_busy" class="badge setup">📷 камера занята</span>
+            <span v-if="state.pcTelemetry?.call?.in_call" class="badge setup" :title="`Источник: ${state.pcTelemetry.call.reason}`">
+              📞 звонок{{ state.pcTelemetry.call.paused.length ? " · медиа на паузе" : "" }}
+            </span>
           </div>
         </div>
 

@@ -58,6 +58,40 @@ async function handleCommand(msg) {
       const tid = Number(msg.tab_id);
       await chrome.tabs.reload(tid);
       data = { id: tid };
+    } else if (action === "read") {
+      let tid = Number(msg.tab_id);
+      if (!Number.isFinite(tid) || tid <= 0) {
+        const active = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+        tid = active[0]?.id ?? 0;
+      }
+      if (!tid) throw new Error("Активная вкладка не найдена");
+      const tab = await chrome.tabs.get(tid);
+      const url = tab.url || "";
+      if (!/^https?:/i.test(url)) {
+        data = { id: tid, title: tab.title || "", url, text: "" };
+      } else {
+        const res = await chrome.scripting.executeScript({
+          target: { tabId: tid },
+          func: () => {
+            const sel = String(window.getSelection?.() || "").trim();
+            const raw = String(document.body?.innerText || "").replace(/\n{3,}/g, "\n\n").trim();
+            return {
+              title: document.title || "",
+              url: location.href,
+              selection: sel.slice(0, 4000),
+              text: raw.slice(0, 12000),
+            };
+          },
+        });
+        const extracted = res?.[0]?.result || {};
+        data = {
+          id: tid,
+          title: extracted.title || tab.title || "",
+          url: extracted.url || url,
+          selection: extracted.selection || "",
+          text: extracted.text || "",
+        };
+      }
     } else {
       throw new Error(`Неизвестная команда: ${action}`);
     }

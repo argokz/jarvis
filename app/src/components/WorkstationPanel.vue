@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from "vue";
-import type { BrowserTab, InstalledApp, RunningApp, SystemdUnit } from "../lib/api";
-import { api, state } from "../lib/state";
+import type { BrowserTab, InstalledApp, RunningApp, SystemdUnit, TabSession } from "../lib/api";
+import { api, sendText, state } from "../lib/state";
 import Icon from "./Icon.vue";
 
 type Section = "tabs" | "apps" | "services" | "terminal";
@@ -18,8 +18,12 @@ function clearMsg() {
 // ── 1. Вкладки браузера ──────────────────────────────────────────────────────
 const tabMode = ref<"extension" | "cdp" | "basic">("basic");
 const tabs = ref<BrowserTab[]>([]);
+const tabSessions = ref<TabSession[]>([]);
 const tabFilter = ref("");
 const newTabUrl = ref("");
+const sessionName = ref("");
+const closeOnSave = ref(false);
+const readPreview = ref<{ title: string; url: string; text: string } | null>(null);
 
 const filteredTabs = computed(() => {
   const q = tabFilter.value.trim().toLowerCase();
@@ -30,9 +34,10 @@ const filteredTabs = computed(() => {
 async function loadTabs() {
   clearMsg();
   try {
-    const r = await api.pcTabs();
+    const [r, sess] = await Promise.all([api.pcTabs(), api.pcTabSessions()]);
     tabMode.value = r.mode;
     tabs.value = r.tabs;
+    tabSessions.value = sess;
   } catch (e) {
     err.value = e instanceof Error ? e.message : String(e);
   }
@@ -55,6 +60,71 @@ async function tabCommand(action: "close" | "activate" | "reload", tabId?: strin
   clearMsg();
   try {
     await api.pcTabAct({ action, tab_id: tabId, query });
+    await loadTabs();
+  } catch (e) {
+    err.value = e instanceof Error ? e.message : String(e);
+  }
+}
+
+async function inspectTab(tabId?: string, url?: string) {
+  clearMsg();
+  busy.value = true;
+  try {
+    const r = await api.pcTabAct({ action: "read", tab_id: tabId, url });
+    readPreview.value = {
+      title: String(r.title || "(без заголовка)"),
+      url: String(r.url || url || ""),
+      text: String(r.selection || r.text || ""),
+    };
+  } catch (e) {
+    err.value = e instanceof Error ? e.message : String(e);
+  } finally {
+    busy.value = false;
+  }
+}
+
+function sendTabToAgent() {
+  if (!readPreview.value) return;
+  const p = readPreview.value;
+  state.tab = "chat";
+  void sendText(
+    `Сделай структурированную выжимку страницы «${p.title}» (${p.url}):\n\n${p.text.slice(0, 8000)}`,
+  );
+}
+
+async function saveSession() {
+  if (!sessionName.value.trim()) return;
+  clearMsg();
+  try {
+    const r = await api.pcTabAct({
+      action: "save_session",
+      session: sessionName.value.trim(),
+      query: tabFilter.value.trim(),
+      close_saved: closeOnSave.value,
+    });
+    note.value = `💾 Сессия «${r.name}» сохранена (${r.count} вкл.)`;
+    sessionName.value = "";
+    await loadTabs();
+  } catch (e) {
+    err.value = e instanceof Error ? e.message : String(e);
+  }
+}
+
+async function restoreSession(name: string) {
+  clearMsg();
+  try {
+    const r = await api.pcTabAct({ action: "restore_session", session: name });
+    note.value = `▶ Восстановлена сессия «${name}» (${r.opened} вкл.)`;
+    await loadTabs();
+  } catch (e) {
+    err.value = e instanceof Error ? e.message : String(e);
+  }
+}
+
+async function removeSession(name: string) {
+  clearMsg();
+  try {
+    await api.pcTabAct({ action: "delete_session", session: name });
     await loadTabs();
   } catch (e) {
     err.value = e instanceof Error ? e.message : String(e);
@@ -311,6 +381,7 @@ onMounted(() => {
 
       <div v-if="tabs.length" class="bar">
         <input v-model="tabFilter" class="grow" placeholder="Фильтр открытых вкладок по названию или сайту…" />
+        <button type="button" class="small" :disabled="busy" @click="inspectTab()">📖 Прочитать активную</button>
         <button
           v-if="tabFilter.trim() && tabMode !== 'basic'"
           type="button"
@@ -319,6 +390,34 @@ onMounted(() => {
         >
           Закрыть совпавшие ({{ filteredTabs.length }})
         </button>
+      </div>
+
+      <form v-if="tabs.length || tabSessions.length" class="bar small" @submit.prevent="saveSession">
+        <input v-model="sessionName" class="grow" placeholder="Сохранить открытые вкладки как сессию («работа», «статьи»)…" />
+        <label v-if="tabMode !== 'basic'" class="check-inline">
+          <input v-model="closeOnSave" type="checkbox" />
+          <span>и закрыть</span>
+        </label>
+        <button class="small" :disabled="!sessionName.trim() || !tabs.length">💾 Сохранить сессию</button>
+      </form>
+
+      <div v-if="tabSessions.length" class="sessions-bar small">
+        <span class="muted">Сессии:</span>
+        <div v-for="s in tabSessions" :key="s.name" class="sess-chip">
+          <button type="button" class="small ghost" :title="`Открыть ${s.tabs.length} вкладок`" @click="restoreSession(s.name)">
+            📂 {{ s.name }} ({{ s.tabs.length }})
+          </button>
+          <button type="button" class="small danger-icon" title="Удалить сессию" @click="removeSession(s.name)">✕</button>
+        </div>
+      </div>
+
+      <div v-if="readPreview" class="sub-box small">
+        <div class="bar">
+          <b class="grow truncate">📖 {{ readPreview.title }}</b>
+          <button type="button" class="small primary" @click="sendTabToAgent">В чат для выжимки</button>
+          <button type="button" class="small" @click="readPreview = null">Скрыть</button>
+        </div>
+        <pre class="log-view">{{ readPreview.text.slice(0, 1500) || "(текст страницы пуст)" }}</pre>
       </div>
 
       <div class="list">
@@ -335,6 +434,7 @@ onMounted(() => {
             <span v-if="t.url" class="small muted truncate">{{ t.url }}</span>
           </div>
           <template v-if="tabMode !== 'basic'">
+            <button type="button" class="small" title="Прочитать текст страницы" @click="inspectTab(t.id, t.url)">📖</button>
             <button v-if="!t.active" type="button" class="small" @click="tabCommand('activate', t.id)">Перейти</button>
             <button v-if="tabMode === 'extension'" type="button" class="small" title="Обновить" @click="tabCommand('reload', t.id)">↻</button>
             <button type="button" class="small danger" title="Закрыть вкладку" @click="tabCommand('close', t.id)">✕</button>
@@ -510,7 +610,22 @@ onMounted(() => {
   background: var(--surface-2); border: 1px solid color-mix(in srgb, var(--accent) 40%, var(--line));
 }
 .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 8px; }
-.chk { display: flex; align-items: center; gap: 8px; cursor: pointer; }
+.chk, .check-inline { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+.sessions-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.sess-chip {
+  display: inline-flex; align-items: center; gap: 2px; padding: 2px 4px;
+  border-radius: 999px; background: var(--surface-2); border: 1px solid var(--line);
+}
+.danger-icon { padding: 2px 6px; min-height: 24px; color: var(--danger); border: 0; background: transparent; }
+.sub-box {
+  display: flex; flex-direction: column; gap: 6px; padding: 10px;
+  border-radius: 10px; background: var(--surface-2); border: 1px solid var(--line);
+}
+.log-view {
+  margin: 0; padding: 8px 10px; border-radius: 8px; background: #0b0d11; color: #dfe6f2;
+  font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  max-height: 180px; overflow: auto; white-space: pre-wrap; word-break: break-word;
+}
 
 .term-out {
   margin: 4px 0 8px;

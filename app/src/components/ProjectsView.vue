@@ -7,7 +7,9 @@ import type { Candidate, Project } from "../lib/api";
 import { isActive, money, pinOf, projectRuns, runChip } from "../lib/code";
 import { addProject, api, probeCode, refreshCode, refreshProjects, refreshRuns, state } from "../lib/state";
 import Icon from "./Icon.vue";
+import VaultPanel from "./VaultPanel.vue";
 
+const mode = ref<"projects" | "vault">("projects");
 const candidates = ref<Candidate[] | null>(null);
 const picking = ref(false);
 const note = ref("");
@@ -74,8 +76,11 @@ async function probe() {
 <template>
   <div class="page scroll">
     <div class="head">
-      <h3>Проекты</h3>
-      <div class="row">
+      <div class="seg" role="tablist">
+        <button type="button" class="small" :class="{ on: mode === 'projects' }" @click="mode = 'projects'">Проекты</button>
+        <button type="button" class="small" :class="{ on: mode === 'vault' }" @click="mode = 'vault'">📚 База знаний</button>
+      </div>
+      <div v-if="mode === 'projects'" class="row">
         <button class="small" :class="{ on: picking }" :aria-expanded="picking" @click="pick">
           <Icon name="plus" :size="15" />
           <span>Добавить</span>
@@ -86,6 +91,9 @@ async function probe() {
         </button>
       </div>
     </div>
+
+    <VaultPanel v-if="mode === 'vault'" />
+    <template v-else>
 
     <div v-if="unavailable" class="banner" role="status">
       <Icon name="alert" :size="18" />
@@ -139,12 +147,19 @@ async function probe() {
         <div v-if="p.error" class="small err">{{ p.error }}</div>
       </button>
     </div>
+    </template>
   </div>
 </template>
 
 <style scoped>
 h3 { margin: 4px 0; font-size: 16px; }
-.head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.head { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+.seg {
+  display: inline-flex; gap: 4px; padding: 3px;
+  background: var(--surface-2); border: 1px solid var(--line); border-radius: 10px;
+}
+.seg button { border: 0; background: transparent; box-shadow: none; border-radius: 7px; padding: 5px 11px; min-height: 32px; color: var(--muted); }
+.seg button.on { background: var(--surface); color: var(--text); font-weight: 600; box-shadow: var(--shadow-sm); }
 .row { display: flex; gap: 8px; }
 .head button.on { border-color: var(--accent); color: var(--accent); }
 .banner {

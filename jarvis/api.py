@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import hmac
 import json
@@ -19,8 +20,8 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from . import (
-    memory as memory_mod, music, overrides, pc, pricing, registry,
-    rules as rules_mod, search as vault_search, tv, weather, workstation,
+    callwatch, mail as mail_mod, memory as memory_mod, music, overrides, pc, pricing, registry,
+    rules as rules_mod, screen as screen_mod, search as vault_search, tv, weather, workstation,
 )
 from .access import ROLES, Access, AccessError
 from .agent import Brain
@@ -98,20 +99,22 @@ ws_mgr = (
     workstation.Workstation(
         search_roots=(*settings.open_roots, *settings.code_roots, settings.vault),
         confirm=confirms,
+        sessions_file=settings.db.parent / "tab_sessions.json",
     )
     if settings.pc_control else None
 )
 television = tv.TV(settings.hass_url, settings.hass_token, settings.tv_entity) if settings.hass_url and settings.hass_token else None
+mailbox = mail_mod.Mail(settings.imap_host, settings.imap_user, settings.imap_password, settings.imap_port)
 sky = weather.Weather(settings.weather_place)  # пустой город — погоды нет
 scenarios = Scenarios(settings.vault, store, home=home, computer=computer, scheduler=scheduler, brain=brain,
                       notifier=notifier, confirm=confirms, tunes=tunes, sky=sky, tv=television,
-                      calendars=brain.calendars, mode_fn=lambda: settings.mode)
+                      calendars=brain.calendars, mode_fn=lambda: settings.mode, mailbox=mailbox)
 scenarios.journal = brain.journal_note
 brain.scenes, brain.computer, brain.tunes, brain.sky, brain.tv, brain.workstation = (
     scenarios, computer, tunes, sky, television, ws_mgr,
 )
 router = VoiceRouter(settings, brain, store, notifier, home=home, computer=computer, scheduler=scheduler,
-                     scenes=scenarios, tunes=tunes, sky=sky, tv=television, workstation=ws_mgr)
+                     scenes=scenarios, tunes=tunes, sky=sky, tv=television, workstation=ws_mgr, mailbox=mailbox)
 voice = VoiceService(router, speech, scheduler, WakeWords(settings.wake_list), scenarios,
                      player=tunes.player if tunes.sources else None, computer=computer,
                      duck=settings.media_duck, quiet_hours=settings.quiet_hours, mode=settings.mode)
@@ -127,6 +130,12 @@ home_rules = rules_mod.HomeRules(
     store, bus, notifier=notifier, announce=voice.announce, door_min_fn=lambda: settings.door_alert_min,
 )
 daily_digest = memory_mod.DailyDigest(settings.vault, store, at_fn=lambda: settings.daily_digest_at)
+call_watch = callwatch.CallWatch(
+    computer=computer, tv=television, player=tunes.player if tunes.sources else None,
+    hass_url=settings.hass_url, hass_token=settings.hass_token, station_entity=settings.station_entity,
+    pause_fn=lambda: settings.call_pause, sensors_fn=lambda: settings.hass_pc_sensors,
+    apps_fn=lambda: settings.call_apps, bus=bus, store=store,
+)
 scheduler.hooks.append(home_rules.tick)
 scheduler.hooks.append(daily_digest.tick)
 
@@ -137,7 +146,7 @@ def _on_home_live(ev: dict) -> None:
         asyncio.get_running_loop().create_task(home_rules.inspect_item(ev["item"]))
 backup = Backup(settings.vault, settings.db, settings.backup_dir, settings.backup_keep, settings.backup_hours)
 status = Status(settings, store, speech, home, tunes, scenarios, scheduler, voice, notifier, web=brain.web,
-                backup=backup)
+                backup=backup, workstation=ws_mgr, tv=television)
 watch = Watch(status, notifier, bus, interval=settings.watch_min * 60)
 # Claude Code в проектах: запуски только от владельца из приложения; коммит и push — после его «да»
 runner = CodeRunner(settings, store, bus, confirms, settings.vault, brain.journal_note)
@@ -169,7 +178,8 @@ async def lifespan(app: FastAPI):
     if settings.telegram_token:
         from .telegram_bot import build
 
-        bot, dp = build(settings, brain, speech, confirms, scheduler, scenarios)
+        bot, dp = build(settings, brain, speech, confirms, scheduler, scenarios, tunes=tunes, computer=computer,
+                        tv=television, panel=panel, workstation=ws_mgr, store=store)
         notifier.use_telegram(bot, settings.telegram_allowed)
         task = asyncio.create_task(dp.start_polling(bot, handle_signals=False))
         log.info("Telegram-бот запущен, разрешённые id: %s", sorted(settings.telegram_allowed) or "НЕТ")
@@ -181,6 +191,8 @@ async def lifespan(app: FastAPI):
         side.append(asyncio.create_task(backup.run()))
     if panel.enabled and settings.home_live:
         side.append(asyncio.create_task(panel.live(_on_home_live)))
+    if computer is not None:
+        side.append(asyncio.create_task(call_watch.run()))
     log.info("сторож: %s; резервная копия: %s", f"раз в {settings.watch_min:g} мин" if side and settings.watch_min > 0
              else "выключен", backup.target or "выключена")
     await runner.recover()  # оборванные запуски — interrupted, карточки на проверке — заново
@@ -512,10 +524,16 @@ class PcPowerIn(BaseModel):
 
 
 class PcTabIn(BaseModel):
-    action: str  # "open" | "close" | "activate" | "reload"
+    action: str  # "open" | "close" | "activate" | "reload" | "read" | "save_session" | "restore_session" | "delete_session"
     url: str = ""
     tab_id: str = ""
     query: str = ""
+    session: str = ""
+    close_saved: bool = False
+
+
+class PcHotkeyIn(BaseModel):
+    binding: str = "<Super>j"
 
 
 class PcAppIn(BaseModel):
@@ -549,6 +567,11 @@ async def pc_tabs_get(user: str = Depends(auth)):
     return await _ws_mgr().list_tabs()
 
 
+@app.get("/pc/tabs/sessions")
+async def pc_tab_sessions_get(user: str = Depends(auth)):
+    return await asyncio.to_thread(_ws_mgr().list_tab_sessions)
+
+
 @app.post("/pc/tabs")
 async def pc_tabs_post(body: PcTabIn, user: str = Depends(auth)):
     mgr = _ws_mgr()
@@ -560,12 +583,51 @@ async def pc_tabs_post(body: PcTabIn, user: str = Depends(auth)):
             res = await mgr.close_tabs(body.tab_id, body.query)
         elif act in ("activate", "reload"):
             res = await mgr.activate_tab(body.tab_id, body.query, reload=(act == "reload"))
+        elif act == "read":
+            res = await mgr.read_tab(body.tab_id, body.query, body.url)
+        elif act == "save_session":
+            res = await mgr.save_tab_session(body.session, body.query, body.close_saved)
+        elif act == "restore_session":
+            res = await mgr.restore_tab_session(body.session)
+        elif act == "delete_session":
+            res = await asyncio.to_thread(mgr.delete_tab_session, body.session)
         else:
             raise HTTPException(400, f"неизвестное действие: {act}")
     except (workstation.WorkstationError, pc.PCError) as e:
         raise HTTPException(400, str(e)) from e
     store.log(user, "app", "tool", "pc_browser_tabs", body.model_dump(exclude_defaults=True))
     return res
+
+
+@app.get("/pc/hotkey")
+async def pc_hotkey_get(user: str = Depends(auth)):
+    if ws_mgr is None:
+        return {"supported": False, "configured": False, "binding": ""}
+    return await ws_mgr.quick_hotkey_status()
+
+
+@app.post("/pc/hotkey")
+async def pc_hotkey_post(body: PcHotkeyIn, user: str = Depends(auth)):
+    try:
+        res = await _ws_mgr().setup_quick_hotkey(body.binding)
+    except workstation.WorkstationError as e:
+        raise HTTPException(400, str(e)) from e
+    store.log(user, "app", "tool", "pc_hotkey", {"binding": body.binding})
+    return res
+
+
+@app.post("/pc/screenshot")
+async def pc_screenshot_post(user: str = Depends(auth)):
+    """Захватить снимок экрана через XDG Portal для Быстрого окна или чата."""
+    if not settings.screen:
+        raise HTTPException(409, "снимок экрана выключен (включите JARVIS_SCREEN=1 в настройках)")
+    try:
+        data, mime = await screen_mod.Screen().capture()
+    except screen_mod.ScreenError as e:
+        raise HTTPException(400, str(e)) from e
+    ext = "jpg" if "jpeg" in mime else "png"
+    store.log(user, "app", "tool", "pc_screenshot", {"mime": mime, "bytes": len(data)})
+    return {"name": f"screen.{ext}", "mime": mime, "data": base64.b64encode(data).decode()}
 
 
 @app.get("/pc/apps")
@@ -645,7 +707,7 @@ async def pc_telemetry_get(user: str = Depends(auth)):
     """Загрузка CPU/ОЗУ/диска/температуры, микрофон/камера и список аудиовыходов этого ПК."""
     if computer is None:
         return {"enabled": False}
-    return await computer.telemetry()
+    return {**await computer.telemetry(), "call": call_watch.public()}
 
 
 @app.post("/pc/audio-output")
@@ -696,11 +758,97 @@ async def memory_digest_post(user: str = Depends(auth)):
     return res
 
 
+class VaultNoteIn(BaseModel):
+    path: str
+    content: str
+
+
+_VAULT_SKIP = frozenset({".obsidian", ".trash", ".git", "99_System"})
+
+
+def _vault_file(rel: str) -> tuple[Path, str]:
+    raw = (rel or "").strip().replace("\\", "/").lstrip("/")
+    if not raw or ".." in Path(raw).parts or not raw.lower().endswith(".md"):
+        raise HTTPException(400, "укажите относительный путь к .md-заметке внутри vault")
+    if any(p in _VAULT_SKIP or p.startswith(".") for p in Path(raw).parts):
+        raise HTTPException(403, "служебные папки vault недоступны для редактирования")
+    root = settings.vault.resolve()
+    target = (root / raw).resolve()
+    if not target.is_relative_to(root):
+        raise HTTPException(403, "выход за пределы папки vault запрещён")
+    return target, target.relative_to(root).as_posix()
+
+
+def _list_vault_notes(folder: str = "", limit: int = 80) -> list[dict]:
+    root = settings.vault.resolve()
+    if not root.is_dir():
+        return []
+    want_folder = folder.strip().strip("/").lower()
+    items: list[dict] = []
+    for p in root.rglob("*.md"):
+        rel = p.relative_to(root)
+        if any(part in _VAULT_SKIP or part.startswith(".") for part in rel.parts):
+            continue
+        top = rel.parts[0] if len(rel.parts) > 1 else ""
+        if want_folder and top.lower() != want_folder:
+            continue
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        items.append({
+            "path": rel.as_posix(),
+            "title": p.stem,
+            "folder": top,
+            "size": st.st_size,
+            "mtime": round(st.st_mtime, 1),
+        })
+    items.sort(key=lambda x: -x["mtime"])
+    return items[:limit]
+
+
 @app.get("/vault/search")
 async def vault_search_get(q: str = "", limit: int = 8, folder: str = "", user: str = Depends(auth)):
     """Ранжированный BM25-поиск по заметкам Obsidian-vault."""
     hits = await asyncio.to_thread(vault_search.search_vault, settings.vault, q, min(max(limit, 1), 30), folder)
     return [{"path": h.path, "title": h.title, "score": h.score, "snippet": h.snippet} for h in hits]
+
+
+@app.get("/vault/notes")
+async def vault_notes_get(folder: str = "", limit: int = 80, user: str = Depends(auth)):
+    """Список заметок Obsidian-vault, отсортированный по дате изменения."""
+    return await asyncio.to_thread(_list_vault_notes, folder, min(max(limit, 1), 200))
+
+
+@app.get("/vault/note")
+async def vault_note_get(path: str, user: str = Depends(auth)):
+    """Прочитать одну .md-заметку из vault."""
+    target, rel = _vault_file(path)
+    if not target.is_file():
+        raise HTTPException(404, f"заметка не найдена: {rel}")
+    try:
+        content = await asyncio.to_thread(target.read_text, "utf-8")
+        mtime = round(target.stat().st_mtime, 1)
+    except OSError as e:
+        raise HTTPException(500, f"не удалось прочитать заметку: {e}") from e
+    return {"path": rel, "title": target.stem, "content": content, "mtime": mtime}
+
+
+@app.put("/vault/note")
+async def vault_note_put(body: VaultNoteIn, user: str = Depends(auth)):
+    """Создать или сохранить .md-заметку в vault."""
+    if len(body.content.encode("utf-8")) > 512_000:
+        raise HTTPException(413, "заметка слишком большая (предел 500 КБ)")
+    target, rel = _vault_file(body.path)
+
+    def write_sync() -> float:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(body.content, encoding="utf-8")
+        return round(target.stat().st_mtime, 1)
+
+    mtime = await asyncio.to_thread(write_sync)
+    store.log(user, "app", "tool", "vault_note_save", {"path": rel, "chars": len(body.content)})
+    return {"ok": True, "path": rel, "title": target.stem, "mtime": mtime}
 
 
 @app.get("/confirmations")
@@ -1057,6 +1205,15 @@ async def settings_put(body: SettingsIn, user: str = Depends(auth)):
         object.__setattr__(settings, "extra_mcp", items_mcp)
     if "JARVIS_DAILY_DIGEST_AT" in changed:
         object.__setattr__(settings, "daily_digest_at", overrides.take_live("JARVIS_DAILY_DIGEST_AT").strip())
+    for key, attr in (("JARVIS_CALL_PAUSE", "call_pause"), ("JARVIS_HASS_PC_SENSORS", "hass_pc_sensors")):
+        if key in changed:
+            object.__setattr__(settings, attr, overrides.take_live(key).strip().lower() in ("1", "true", "yes", "on"))
+    if "JARVIS_CALL_APPS" in changed:
+        object.__setattr__(settings, "call_apps", overrides.take_live("JARVIS_CALL_APPS").strip())
+    if "JARVIS_LOCAL_LLM_URL" in changed:
+        object.__setattr__(settings, "local_llm_url", overrides.take_live("JARVIS_LOCAL_LLM_URL").strip().rstrip("/"))
+    if "JARVIS_LOCAL_LLM_MODEL" in changed:
+        object.__setattr__(settings, "local_llm_model", overrides.take_live("JARVIS_LOCAL_LLM_MODEL").strip() or "qwen2.5:7b")
     return {**overrides.describe(), "changed": changed}
 
 

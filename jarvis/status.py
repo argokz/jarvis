@@ -63,13 +63,16 @@ def try_(text: str, via: str = "fast", effect: str = "") -> dict:
 class Status:
     def __init__(self, settings, store, speech, home, tunes, scenarios, scheduler, voice, notifier, web=None,
                  client: httpx.AsyncClient | None = None, env=os.getenv, clock=time.time, backup=None,
-                 mic=system_mic):
+                 mic=system_mic, workstation=None, tv=None):
         self.backup = backup
+        self.workstation = workstation
+        self.tv = tv
         self._mic = mic  # async () -> {"volume", "muted"} | None: системный микрофон этого компьютера
         self.s, self.store, self.speech, self.home, self.tunes = settings, store, speech, home, tunes
         self.scenarios, self.scheduler, self.voice, self.notifier, self.web = scenarios, scheduler, voice, notifier, web
         self._client = client or httpx.AsyncClient(timeout=PROBE_TIMEOUT)
-        self._env, self._clock = env, clock
+        self._clock = clock
+        self._env = env
 
     async def _alive(self, url: str) -> bool:
         """Сервер отвечает: любой ответ по HTTP, даже 404, значит, что он запущен."""
@@ -120,6 +123,30 @@ class Status:
                        "Home Assistant на связи. Устройства, команды и добавление новых — на вкладке «Дом».", tries=[
             try_("Какие устройства есть дома?", effect="только перечислит, ничего не включит")])
 
+    async def _tv(self) -> dict:
+        if not self.tv or not getattr(self.tv, "enabled", False):
+            return feature("tv", "Телевизор Android TV", "setup", "Интеграция с телевизором ждёт Home Assistant.",
+                           "Впишите HASS_URL и HASS_TOKEN в .env и добавьте Android TV Remote на вкладке «Дом».")
+        try:
+            st = await asyncio.wait_for(self.tv.find_entity(), HOME_TIMEOUT)
+        except Exception:
+            return feature("tv", "Телевизор Android TV", "setup", "Android TV Remote ещё не сопряжён.",
+                           "На вкладке «Дом» добавьте Android TV Remote и введите код с экрана ТВ.")
+        attrs = st.get("attributes") or {}
+        name = attrs.get("friendly_name") or "Телевизор"
+        if st.get("state") == "unavailable":
+            return feature("tv", "Телевизор Android TV", "down", f"{name} сейчас не в сети.",
+                           "Проверьте питание и Wi-Fi телевизора.")
+        state_ru = "включён" if st.get("state") == "on" else "в спящем режиме"
+        return feature(
+            "tv", "Телевизор Android TV", "ready",
+            f"{name} ({state_ru}). Пульт, громкость и приложения — на вкладке «Дом» и голосом.",
+            tries=[
+                try_("Что сейчас открыто на телевизоре?"),
+                try_("Включи Кинопоиск на телевизоре", effect="включит ТВ и откроет Кинопоиск"),
+            ],
+        )
+
     def _features(self) -> list[dict]:
         s, out = self.s, []
         has_key = bool(self._env("ANTHROPIC_API_KEY"))
@@ -137,8 +164,20 @@ class Status:
             out.append(feature("pc", "Компьютер: громкость, плееры, сайты", "ready", tries=[
                 try_("Какая сейчас громкость?"),
                 try_("Открой сайт wikipedia.org", effect="откроется вкладка в браузере")]))
+            ext_on = bool(self.workstation and getattr(self.workstation, "bridge", None) and self.workstation.bridge.connected)
+            ws_note = (
+                f"Мост браузера подключён (вкладок: {len(self.workstation.bridge.tabs)}). Программы, службы systemd и поиск в терминале готовы."
+                if ext_on else
+                "Программы, службы systemd и поиск в терминале готовы. Для чтения и закрытия вкладок подключите extensions/jarvis-tabs."
+            )
+            out.append(feature("workstation", "Рабочая станция: вкладки, программы, службы", "ready", ws_note, tries=[
+                try_("Какие программы сейчас запущены?"),
+                try_("Какие вкладки открыты в браузере?"),
+            ]))
         else:
             out.append(feature("pc", "Компьютер: громкость, плееры, сайты", "off", hint="JARVIS_PC_CONTROL=1 в .env."))
+            out.append(feature("workstation", "Рабочая станция: вкладки, программы, службы", "off",
+                               hint="JARVIS_PC_CONTROL=1 в .env."))
 
         if s.weather_place:
             out.append(feature("weather", "Погода и сводка дня", "ready",
@@ -203,6 +242,13 @@ class Status:
         else:
             out.append(feature("notion", "Notion", "setup", hint="Впишите NOTION_TOKEN в .env."))
 
+        if getattr(s, "imap_host", "") and getattr(s, "imap_user", "") and getattr(s, "imap_password", ""):
+            out.append(feature("mail", "Почта (только чтение)", "ready", f"IMAP: {s.imap_user}@{s.imap_host}.", tries=[
+                try_("Есть ли новые письма?")]))
+        else:
+            out.append(feature("mail", "Почта (только чтение)", "setup",
+                               hint="Укажите JARVIS_IMAP_HOST, JARVIS_IMAP_USER и JARVIS_IMAP_PASSWORD в настройках."))
+
         if s.telegram_token and s.telegram_allowed:
             out.append(feature("telegram", "Telegram", "ready", "Бот запущен: напишите ему или отправьте голосовое."))
         else:
@@ -220,9 +266,9 @@ class Status:
         return out
 
     async def collect(self) -> dict:
-        voice, home = await asyncio.gather(self._voice(), self._home())
+        voice, home, tv_card = await asyncio.gather(self._voice(), self._home(), self._tv())
         rest = self._features()
-        features = [rest[0], voice, *rest[1:4], home, *rest[4:]]
+        features = [rest[0], voice, *rest[1:5], home, tv_card, *rest[5:]]
         midnight = datetime.fromtimestamp(self._clock()).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
         spent, turns = self.store.spent(midnight)
         return {

@@ -104,11 +104,88 @@ fn service_action(unit: String, action: String) -> Result<Vec<Service>, String> 
     }
 }
 
+/// Сохранить удалённый токен в системном хранилище ключей Linux (Secret Service / secret-tool).
+/// Токен передаётся только через stdin, никогда в аргументах процесса.
+#[tauri::command(async)]
+fn keyring_save(token: String) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let Ok(mut child) = Command::new("secret-tool")
+            .args(["store", "--label=Jarvis Core Token", "service", "jarvis-app", "account", "remote"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return false;
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(token.as_bytes());
+        }
+        child.wait().is_ok_and(|s| s.success())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = token;
+        false
+    }
+}
+
+#[tauri::command(async)]
+fn keyring_load() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let out = std::process::Command::new("secret-tool")
+            .args(["lookup", "service", "jarvis-app", "account", "remote"])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let val = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if val.is_empty() { None } else { Some(val) }
+    }
+    #[cfg(not(target_os = "linux"))]
+    None
+}
+
+#[tauri::command(async)]
+fn keyring_clear() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("secret-tool")
+            .args(["clear", "service", "jarvis-app", "account", "remote"])
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+    #[cfg(not(target_os = "linux"))]
+    false
+}
+
 fn reveal(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
+        let _ = window.eval("window.dispatchEvent(new CustomEvent('jarvis:tray-wake'))");
+    }
+}
+
+#[cfg(desktop)]
+fn trim_memory(app: &tauri::AppHandle) {
+    for label in ["quick", "avatar"] {
+        if let Some(w) = app.get_webview_window(label) {
+            if !w.is_visible().unwrap_or(false) {
+                let _ = w.destroy();
+            }
+        }
+    }
+    if let Some(main) = app.get_webview_window("main") {
+        if !main.is_visible().unwrap_or(false) {
+            let _ = main.eval("window.dispatchEvent(new CustomEvent('jarvis:tray-sleep'))");
+        }
     }
 }
 
@@ -231,8 +308,9 @@ fn tray(app: &tauri::App) -> tauri::Result<()> {
     let open = MenuItem::with_id(app, "open", "Открыть Jarvis", true, None::<&str>)?;
     let quick = MenuItem::with_id(app, "quick", "Быстрое окно", true, None::<&str>)?;
     let avatar = MenuItem::with_id(app, "avatar", "Персонаж", true, None::<&str>)?;
+    let trim = MenuItem::with_id(app, "trim", "Освободить память", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Выйти", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&open, &quick, &avatar, &quit])?;
+    let menu = Menu::with_items(app, &[&open, &quick, &avatar, &trim, &quit])?;
     let mut builder = TrayIconBuilder::with_id("main")
         .tooltip("Jarvis")
         .menu(&menu)
@@ -241,6 +319,7 @@ fn tray(app: &tauri::App) -> tauri::Result<()> {
             "open" => reveal(app),
             "quick" => toggle_quick(app),
             "avatar" => toggle_avatar(app),
+            "trim" => trim_memory(app),
             "quit" => app.exit(0),
             _ => {}
         })
@@ -279,16 +358,22 @@ pub fn run() {
             ))
             .on_window_event(|window, event| {
                 if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                    if window.app_handle().try_state::<HasTray>().is_some_and(|t| t.0) {
-                        api.prevent_close(); // крестик прячет окно в трей; выход — в меню значка
+                    // Вспомогательные окна (quick, avatar) закрываем по-настоящему, освобождая память WebKit;
+                    // главное окно прячем в трей, если значок в трее есть.
+                    if window.label() == "main" && window.app_handle().try_state::<HasTray>().is_some_and(|t| t.0) {
+                        api.prevent_close();
                         let _ = window.hide();
+                        if let Some(wv) = window.app_handle().get_webview_window("main") {
+                            let _ = wv.eval("window.dispatchEvent(new CustomEvent('jarvis:tray-sleep'))");
+                        }
                     }
                 }
             });
     }
     builder
         .invoke_handler(tauri::generate_handler![
-            local_conn, services, service_action, show_window, open_external, open_main, hide_quick, open_avatar
+            local_conn, services, service_action, show_window, open_external, open_main, hide_quick, open_avatar,
+            keyring_save, keyring_load, keyring_clear
         ])
         .setup(|app| {
             // главное окно создаётся здесь, а не в tauri.conf.json: только так ему можно дать микрофон

@@ -11,8 +11,9 @@ from collections.abc import AsyncIterator
 from datetime import datetime
 
 import anthropic
+import httpx
 
-from . import browser, music, pc, pricing, printing, registry, scenarios, schedule, tv, weather, workstation
+from . import browser, mail, music, pc, pricing, printing, registry, scenarios, schedule, tv, weather, workstation
 from .agent import Brain
 from .config import Settings
 from .home import READ_ONLY, Home
@@ -73,6 +74,9 @@ music_play ничего не говори: что включилось, проз
 WEATHER_HINT = """
 Погоду узнавай сам инструментом weather, без delegate: «какая погода», «нужен ли зонт», «что завтра». Отвечай по его результату одной-двумя фразами. Если город не назван, а weather ответил, что город не задан, — спроси город.
 """
+MAIL_HINT = """
+Почту проверяй сам инструментом mail_check (только чтение, письма не помечаются прочитанными): action unread — новые непрочитанные, search — поиск по query. Отвечай кратко, без технических заголовков.
+"""
 TV_HINT = """
 Телевизором управляй сам инструментом tv_control, без delegate и без Google Cast: включить и выключить (power_on, power_off), громкость и кнопки пульта (key: vol_up, vol_down, mute, play_pause, home, back, up, down, left, right, ok), открыть приложение (app: YouTube, Кинопоиск, VK Видео, Rutube, Иви, Okko, Wink, ТВ) или найти и включить видео YouTube на экране телевизора (youtube с query). Перед tv_control ничего не говори (кроме status): результат прозвучит сам.
 """
@@ -97,9 +101,10 @@ SCENARIO_HINT = """
 HOME = """
 Умным домом управляй сам, без delegate: инструменты Hass включают, выключают и настраивают устройства, \
 homeassistant__GetLiveContext сообщает их текущее состояние и показания датчиков. В name и area передавай \
-названия точно как в списке ниже, в именительном падеже. Перед действием скажи короткую фразу вроде \
-«Включаю свет в зале.» и сразу вызывай инструмент. Нужного устройства в списке нет — так и скажи, \
-ничего не вызывая.
+названия точно как в списке ниже, в именительном падеже. Если в квадратных скобках реплики указана комната \
+устройства (например, «комната: Гостиная»), а пользователь не назвал другую комнату («включи свет», «сделай тише»), \
+применяй действие именно к этой комнате. Перед действием скажи короткую фразу вроде «Включаю свет в зале.» и \
+сразу вызывай инструмент. Нужного устройства в списке нет — так и скажи, ничего не вызывая.
 
 {overview}
 """
@@ -123,9 +128,10 @@ HISTORY_TURNS = 12
 HISTORY_ROWS = HISTORY_TURNS * 4  # записей журнала в истории: реплики, вызовы инструментов и их результаты
 
 
-def stamp(ts: float, text: str) -> str:
-    """Реплика пользователя с её временем. Вид один и тот же в своём ходе и потом в истории — иначе кэш промахнётся."""
-    return f"[{datetime.fromtimestamp(ts):%Y-%m-%d %H:%M, %a}] {text}"
+def stamp(ts: float, text: str, room: str = "") -> str:
+    """Реплика пользователя с её временем (и комнатой микрофона, если задана)."""
+    where = f" | комната: {room.strip()}" if room.strip() else ""
+    return f"[{datetime.fromtimestamp(ts):%Y-%m-%d %H:%M, %a}{where}] {text}"
 
 
 ROUTER_TIMEOUT = 20.0
@@ -138,7 +144,7 @@ class VoiceRouter:
                  computer: pc.PC | None = None, scheduler: schedule.Scheduler | None = None,
                  scenes: scenarios.Scenarios | None = None, tunes: music.Music | None = None,
                  sky: weather.Weather | None = None, tv: tv.TV | None = None,
-                 workstation: workstation.Workstation | None = None):
+                 workstation: workstation.Workstation | None = None, mailbox: mail.Mail | None = None):
         self.s, self.brain, self.store, self.notifier = settings, brain, store, notifier
         self.home = home            # None — дом только через агента (delegate)
         self.computer = computer    # None — громкость и плееры на ПК выключены
@@ -150,6 +156,7 @@ class VoiceRouter:
         # Иначе такой вопрос уходил агенту и искался в интернете дольше, чем голос ждёт.
         self.sky = sky  # None — погоды нет
         self.tv = tv if tv is not None and tv.enabled else None  # None — телевизора нет
+        self.mail = mailbox if mailbox is not None and mailbox.enabled else None  # None — почта не настроена
         self._client = client
         self._background: set[asyncio.Task] = set()
         self._anchor: dict[str, int] = {}  # с какой записи журнала начинается история (см. _window)
@@ -188,10 +195,11 @@ class VoiceRouter:
             capabilities=", а также к " + ", ".join(c for c, _ in on) if on else "",
             open_hint="".join(f"; {h}" for _, h in on),
             home=(OWN_TOOLS if self.scheduler or self.computer or scenes or self.tunes or self.sky or self.tv
-                  or home_overview is not None else "")
+                  or self.mail or home_overview is not None else "")
             + (SCHEDULE_HINT if self.scheduler else "")
             + (MUSIC_HINT if self.tunes else "")
             + (WEATHER_HINT if self.sky else "")
+            + (MAIL_HINT if self.mail else "")
             + (TV_HINT if self.tv else "")
             + (WORKSTATION_HINT if self.ws else "")
             + (SCENARIO_HINT.format(list=scenes) if scenes else "")
@@ -271,6 +279,7 @@ class VoiceRouter:
         scenes = self.scenes.summary() if self.scenes else ""  # сценариев нет — нет и инструмента
         own_tools = [*(schedule.TOOLS if self.scheduler else []), *([scenarios.RUN_TOOL] if scenes else []),
                      *([self.tunes.tool()] if self.tunes else []), *([weather.TOOL] if self.sky else []),
+                     *([mail.TOOL] if self.mail else []),
                      *([tv.TOOL] if self.tv else []), *pc_tools, *(workstation.TOOLS if self.ws else []), *home_tools]
         # Инструменты и подсказка меняются редко — отдельная точка кэша: её читает любой следующий ход,
         # даже когда история уже другая. Вторая точка (cache_control запроса) идёт по концу истории.
@@ -310,7 +319,7 @@ class VoiceRouter:
                                                              "tokens": used})
             return True
 
-    async def respond(self, user_id: str, text: str, channel: str = "voice") -> AsyncIterator[str]:
+    async def respond(self, user_id: str, text: str, channel: str = "voice", room: str = "") -> AsyncIterator[str]:
         """Отдаёт фрагменты ответа по мере генерации — их сразу можно озвучивать."""
         if refused := pricing.over_daily(self.store, self.s.daily_budget_usd):
             yield refused
@@ -319,7 +328,7 @@ class VoiceRouter:
         # delegate — тоже в истории: иначе модель видит свой прошлый ответ «нашёл, записал» без вызова
         # рядом и в следующей реплике объявляет, что ничего не делала
         now = time.time()  # одно время и модели, и журналу: в истории реплика должна выглядеть так же
-        messages = self.history(user_id, own | {"delegate"}) + [{"role": "user", "content": stamp(now, text)}]
+        messages = self.history(user_id, own | {"delegate"}) + [{"role": "user", "content": stamp(now, text, room)}]
         self.store.log(user_id, channel, "user", payload=text, ts=now)
         spoken: list[str] = []
         used: dict[str, int] = {}  # токены всех запросов этого хода
@@ -356,6 +365,14 @@ class VoiceRouter:
                     if isinstance(e, TypeError) and "authentication" not in str(e):
                         raise
                     log.error("роутер: ошибка API: %r", e)
+                    if getattr(self.s, "local_llm_url", ""):
+                        local_reply = await self._local_fallback(
+                            user_id, channel, system[0]["text"], messages, tools, own, home_names,
+                        )
+                        if local_reply:
+                            spoken.append(local_reply)
+                            yield local_reply
+                            return
                     msg = ("Не задан ключ Anthropic API." if isinstance(e, TypeError)
                            else "Не получилось связаться с моделью, попробуйте ещё раз.")
                     spoken.append(msg)
@@ -418,7 +435,7 @@ class VoiceRouter:
         if block.name == "tv_control":
             args = block.input if isinstance(block.input, dict) else {}
             return args.get("action") == "status"
-        if block.name == "weather":
+        if block.name == "weather" or block.name == "mail_check":
             return True
         if block.name in workstation.READ_ACTIONS:
             return workstation.is_read_only(block.name, block.input if isinstance(block.input, dict) else {})
@@ -450,6 +467,11 @@ class VoiceRouter:
                 text, is_error = await self.sky.call(args), False
             except weather.WeatherError as e:
                 text, is_error = f"Погода недоступна: {e}", True
+        elif block.name == "mail_check":
+            try:
+                text, is_error = await self.mail.call(args), False
+            except mail.MailError as e:
+                text, is_error = f"Почта недоступна: {e}", True
         elif block.name == "music_play":
             self.brain.journal_note(f"музыка: {args.get('query', '')} ({channel})")
             try:
@@ -481,6 +503,72 @@ class VoiceRouter:
         # результат — в журнал: по нему модель в следующих ходах видит, что и чем кончилось (см. history)
         self.store.log(user_id, channel, "tool_result", block.name, {"text": text[:1500], **failed})
         return {"type": "tool_result", "tool_use_id": block.id, "content": text, **failed}
+
+    async def _local_fallback(
+        self, user_id: str, channel: str, system_text: str, messages: list[dict],
+        tools: list[dict], own: set[str], home_names: set[str],
+    ) -> str | None:
+        """Локальный офлайн-фолбэк через Ollama / OpenAI-совместимый API (`JARVIS_LOCAL_LLM_URL`)."""
+        base = str(getattr(self.s, "local_llm_url", "") or "").rstrip("/")
+        model = str(getattr(self.s, "local_llm_model", "") or "qwen2.5:7b")
+        if not base:
+            return None
+        oai_tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": t["name"],
+                    "description": t.get("description", ""),
+                    "parameters": t.get("input_schema") or {"type": "object", "properties": {}},
+                },
+            }
+            for t in tools
+            if t.get("name") in own
+        ]
+        oai_msgs: list[dict] = [{"role": "system", "content": system_text}]
+        for m in messages[-10:]:
+            if isinstance(m.get("content"), str):
+                oai_msgs.append({"role": m["role"], "content": m["content"]})
+        try:
+            async with httpx.AsyncClient(timeout=ROUTER_TIMEOUT) as client:
+                for _ in range(2):
+                    payload: dict = {"model": model, "messages": oai_msgs, "temperature": 0.2}
+                    if oai_tools:
+                        payload["tools"] = oai_tools
+                    resp = await client.post(f"{base}/chat/completions", json=payload)
+                    resp.raise_for_status()
+                    data = resp.json()
+                    msg = ((data.get("choices") or [{}])[0]).get("message") or {}
+                    tcalls = msg.get("tool_calls") or []
+                    if not tcalls:
+                        return str(msg.get("content") or "").strip() or None
+                    oai_msgs.append(msg)
+                    ready_parts: list[str] = []
+                    needs_more = False
+                    for idx, tc in enumerate(tcalls):
+                        fn = tc.get("function") or {}
+                        name = str(fn.get("name") or "")
+                        if name not in own:
+                            continue
+                        raw_args = fn.get("arguments") or "{}"
+                        try:
+                            parsed = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+                        except (ValueError, TypeError):
+                            parsed = {}
+                        block = type("_LocalCall", (), {"id": str(tc.get("id") or f"loc_{idx}"), "name": name, "input": parsed})()
+                        res = await self._call(user_id, channel, block, home_names)
+                        oai_msgs.append({"role": "tool", "tool_call_id": block.id, "content": res["content"]})
+                        if self._reads(block, home_names) or res.get("is_error"):
+                            needs_more = True
+                        elif name in READY:
+                            ready_parts.append(res["content"])
+                    if not needs_more:
+                        spoken = str(msg.get("content") or "").strip()
+                        return " ".join(x for x in (spoken, *ready_parts) if x) or "Готово."
+            return "Готово."
+        except Exception as e:
+            log.warning("локальный офлайн-фолбэк (%s) не сработал: %r", base, e)
+            return None
 
     async def _delegate(self, user_id: str, task: str, channel: str) -> AsyncIterator[str]:
         self.store.log(user_id, channel, "tool", "delegate", {"task": task[:1500]})
