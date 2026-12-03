@@ -75,6 +75,12 @@ function pairs(p: Record<string, unknown>): string {
     .join(" · ");
 }
 
+/** Камера по id: pc, dev-…, ipc-… → понятное название. */
+const camName = (v: unknown): string => {
+  const id = String(v ?? "");
+  return id === "pc" ? "Вебкамера ПК" : id.startsWith("dev-") ? "Камера устройства" : id.startsWith("ip") ? "IP-камера" : id;
+};
+
 /** Имя инструмента без служебных приставок: mcp__home__intent__HassTurnOn → HassTurnOn. */
 export const bareTool = (name: string): string => name.replace(/^mcp__[a-z]+__/, "").replace(/^(intent|homeassistant|todo)__/, "");
 
@@ -107,6 +113,12 @@ export function describe(j: Pick<JournalEvent, "kind" | "name" | "text">, device
   const p = parse(j.text);
   const tool = bareTool(j.name || "");
   const by = typeof p.by === "string" && p.by !== "владелец" ? ` (${p.by})` : "";
+
+  // расход на камеры: утренняя сводка и узнавание по фото (дешёвая модель)
+  if ((j.kind === "summary" || j.kind === "identify") && !j.name) {
+    const cost = typeof p.cost_usd === "number" ? `$${p.cost_usd.toFixed(4)}` : "";
+    return { icon: "📹", title: j.kind === "summary" ? "Сводка по камерам" : "Узнал, кто на камере", detail: cost, area: "home" };
+  }
 
   if (j.kind === "alert") {
     if (j.name.startsWith("webhook:") || j.name.startsWith("rule:")) {
@@ -242,6 +254,34 @@ export function describe(j: Pick<JournalEvent, "kind" | "name" | "text">, device
       return { icon: "🗑", title: `Удалён сценарий: ${str(p.name)}`, detail: "", area: "home" };
     case "vault_search":
       return { icon: "🔎", title: `Поиск в заметках: «${str(p.query, 80)}»`, detail: p.folder ? `папка: ${str(p.folder)}` : "", area: "agent" };
+    case "camera_watch":
+      return { icon: "📹", title: "Смотрели камеру", detail: camName(p.source), area: "home" };
+    case "camera_pc":
+      return { icon: "📹", title: `Вебкамера ПК — ${p.allow ? "разрешено смотреть" : "запрещено смотреть"}`, detail: "", area: "home" };
+    case "camera_record":
+      return { icon: "⏺", title: `${camName(p.source)} — ${p.on ? "запись включена" : "запись выключена"}`, detail: "", area: "home" };
+    case "camera_ip_save":
+      return { icon: "📹", title: `IP-камера: ${str(p.name)}`, detail: str(p.host), area: "home" };
+    case "camera_ip_remove":
+      return { icon: "📹", title: "Убрана IP-камера", detail: "", area: "home" };
+    case "camera_control": {
+      const what: Record<string, string> = { infrared: "ночная подсветка", flip: "переворот", mirror: "отражение",
+        brightness: "яркость", reboot: "перезагрузка", audio: "микрофон камеры", preset_goto: "к позиции", preset_set: "запомнить позицию" };
+      return { icon: "🎛", title: `Камера — ${what[String(p.key)] ?? str(p.key)}`, detail: p.value !== undefined && p.value !== null ? str(p.value) : "", area: "home" };
+    }
+    case "intercom_call":
+      return { icon: "🗣", title: "Разговор с устройством", detail: "", area: "home" };
+    case "people_add":
+      return { icon: "👤", title: "Добавлен в «Кого узнавать»", detail: ({ person: "человек", cat: "кошка", dog: "собака" } as Record<string, string>)[String(p.kind)] ?? "", area: "home" };
+    case "people_remove":
+      return { icon: "👤", title: "Убран из «Кого узнавать»", detail: "", area: "home" };
+    case "camera":
+      return { icon: "📹", title: `Камера: ${str(p.action)}`, detail: str(p.camera ?? ""), area: "home" };
+    case "camera_look":
+    case "camera_event_look":
+      return { icon: "👀", title: "Посмотрел камеру", detail: str(p.camera ?? p.ids ?? ""), area: "home" };
+    case "camera_events":
+      return { icon: "📹", title: "Посмотрел события камер", detail: p.hours ? `за ${p.hours} ч` : "", area: "home" };
     case "access_invite":
       return { icon: "🔑", title: `Выдан код: ${str(p.name)}`, detail: ROLE[String(p.role)] ?? "", area: "access" };
     case "access_redeem":

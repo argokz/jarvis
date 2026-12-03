@@ -93,6 +93,12 @@ FIELDS: tuple[Field, ...] = (
           pattern=r"(media_player\.[a-z0-9_]+)?", hint="Пусто — первая Станция в Home Assistant"),
     Field("JARVIS_TV_ENTITY", "Пульт телевизора Android TV", "Возможности",
           pattern=r"(remote\.[a-z0-9_]+)?", hint="Пусто — первый пульт Android TV в Home Assistant"),
+    Field("JARVIS_TV_ADB", "Адрес телевизора для ADB", "Возможности",
+          pattern=r"([a-z0-9.-]+(:\d{1,5})?)?",
+          hint="IP телевизора, например 192.168.0.184; на ТВ включите отладку по сети. Открывает приложения "
+               "по пакету и каналы по номеру"),
+    Field("JARVIS_TV_PLAYLIST", "Плейлист каналов Perfect Player (ссылка M3U)", "Возможности", "secret",
+          hint="Та же ссылка, что в Perfect Player: по ней «включи Первый канал» находит номер канала"),
     Field("JARVIS_WEATHER_PLACE", "Город для погоды", "Возможности",
           hint="Название («Алматы») или «широта, долгота»; пусто — погоды нет. Данные — Open-Meteo, без ключа"),
     # Умный дом
@@ -158,7 +164,7 @@ LIVE = frozenset({
     "JARVIS_MODE", "JARVIS_AGENT_SOFT_USD",
     "JARVIS_DOOR_ALERT_MIN", "JARVIS_EXTRA_MCP", "JARVIS_DAILY_DIGEST_AT",
     "JARVIS_CALL_PAUSE", "JARVIS_HASS_PC_SENSORS", "JARVIS_CALL_APPS",
-    "JARVIS_LOCAL_LLM_URL", "JARVIS_LOCAL_LLM_MODEL",
+    "JARVIS_LOCAL_LLM_URL", "JARVIS_LOCAL_LLM_MODEL", "JARVIS_TV_ADB", "JARVIS_TV_PLAYLIST",
 })
 
 

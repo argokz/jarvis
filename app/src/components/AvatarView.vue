@@ -167,7 +167,7 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; align-item
 .user { color: var(--muted); font-size: 14px; }
 .reply { font-size: 17px; line-height: 1.45; }
 .hint { color: var(--muted); font-size: 14px; text-align: center; max-width: 420px; }
-footer { padding: 10px 14px calc(14px + env(safe-area-inset-bottom)); display: flex; flex-direction: column; gap: 8px; }
+footer { padding: 10px 14px calc(14px + var(--safe-bottom)); display: flex; flex-direction: column; gap: 8px; }
 .mic-line { display: flex; align-items: center; justify-content: center; gap: 8px; flex-wrap: wrap; }
 .ear {
   display: inline-flex; align-items: center; gap: 8px; min-height: 40px; padding: 0 14px; border-radius: 999px;

@@ -413,6 +413,120 @@ export interface SettingsReport {
   file: string;
   changed?: string[];
 }
+/** Камера, которую сейчас можно смотреть: вебкамера ПК или устройство с разрешённой камерой. */
+export interface CameraSource {
+  id: string;
+  name: string;
+  kind: "pc" | "device" | "ip";
+  watching: string[]; // кто смотрит сейчас
+}
+/** IP-камера, добавленная в приложении; пароль сюда не приходит — только «задан». */
+export interface IpCamera {
+  id: string;
+  name: string;
+  host: string;
+  port: number;
+  path: string;
+  user: string;
+  password_set: boolean;
+}
+export type IpCameraForm = Omit<IpCamera, "password_set" | "id"> & { id?: string; password: string };
+/** Запись камеры за 10 минут; live — пишется прямо сейчас. */
+export interface RecSegment { file: string; start: number; end: number; size: number; live: boolean }
+/** Событие движения: время, сила, есть ли кадр и что заметил ассистент. */
+export interface RecEvent {
+  id: string; camera: string; start: number; end: number; peak: number; thumb: boolean; note: string;
+  labels?: string[]; who?: string[]; reason?: string;
+}
+export interface Recordings {
+  cameras: { id: string; name: string; state: string; events: number; used: number; cap: number }[];
+  camera: string;
+  segments: RecSegment[];
+  events: RecEvent[];
+  summary: { at?: number; text?: string };
+}
+export interface CameraControlState { audio: boolean | null; infrared: string; flip: boolean; mirror: boolean; brightness: number }
+
+/** Кого узнавать на камерах: человек, кошка или собака с фото. */
+export interface Person { id: string; name: string; kind: "person" | "cat" | "dog"; notify: boolean; photos: string[] }
+export interface SentrySettings {
+  notify_unknown: boolean;
+  notify_animals: boolean;
+  presence: Record<string, string[]>; // датчик присутствия → камеры
+  available: boolean;
+}
+export interface PresenceSensor { id: string; name: string; kind: string; state: string }
+
+/** Музыка: что играет на компьютере и чем управлять из приложения. */
+export interface MusicTrack { title: string; artist: string; duration: number | null; ref: string; source: string; cover: string; liked: boolean }
+export interface MusicState {
+  state: "playing" | "paused" | "stopped";
+  now: string;
+  track: MusicTrack | null;
+  position: number;
+  queue: MusicQueueItem[];
+  level: number;
+  muted: boolean;
+  error: string;
+  wave: { diversity: string; mood: string; language: string };
+  yandex: boolean;
+  /** где звучит: компьютер, телевизор или оба; tv — можно ли выводить на телевизор */
+  output?: "pc" | "tv" | "both";
+  tv?: boolean;
+  repeat?: "off" | "all" | "one";
+  /** где звучит сейчас (сразу в нескольких местах): pc, tv, station, dev:<id устройства> */
+  outputs?: string[];
+  /** где можно играть: компьютер, ТВ, Станция, устройства с открытым приложением */
+  places?: { id: string; name: string }[];
+  /** волна: очередь пополняется сама */
+  endless?: boolean;
+  index?: number;
+}
+/** i — номер в очереди (для «включить», «убрать») */
+export interface MusicQueueItem { i: number; label: string; title?: string; artist?: string; cover: string; duration?: number | null; ref?: string }
+/** Трек в списке: id — ссылка Яндекса «трек:альбом» */
+export interface MusicRow { id: string; title: string; artist: string; cover: string; duration: number; liked: boolean; available: boolean }
+export interface MusicStation { id: string; title: string; color: string; icon: string }
+export interface MusicCard { id?: string; kind?: string; uid?: string; title: string; artist?: string; about?: string; cover: string; count?: number; year?: number }
+export interface MusicHome {
+  stations: { title: string; items: MusicStation[] }[];
+  daily: MusicCard[];
+  releases: MusicCard[];
+  chart: { title: string; tracks: MusicRow[] };
+}
+export interface MusicCollection { likes: number; own: MusicCard[]; albums: MusicCard[]; artists: MusicCard[] }
+export interface MusicList { kind: string; id: string; uid: string; title: string; subtitle: string; cover: string; tracks: MusicRow[] }
+export interface MusicItem { id: string; uid?: string; title: string; artist?: string; cover: string; count?: number; year?: number; duration?: number }
+export interface MusicSearch { tracks: MusicItem[]; albums: MusicItem[]; artists: MusicItem[]; playlists: MusicItem[] }
+/** Кино на телевизоре: что идёт, где остановились, что посмотреть. */
+export interface WatchShow {
+  key: string; title: string; app: string; package: string; kind: "series" | "movie" | "";
+  season: number | null; episode: number | null; episode_title: string; position: number; watched: number;
+  started: number; updated: number; status: "watching" | "finished" | "dropped";
+  ivi_id: number | null; poster: string; url: string; last: [number, number] | null; duration: number | null;
+}
+export interface WatchItem {
+  ivi_id: number | null; title: string; kind: "series" | "movie" | ""; year: number | null; rating: number | null;
+  poster: string; about: string; url: string; last: [number, number] | null; why?: string;
+}
+export interface WatchNow { app: string; package: string; state: "playing" | "paused"; position: number; title: string; key: string;
+  season?: number | null; episode?: number | null; poster?: string; kind?: string }
+export interface WatchState {
+  enabled: boolean; now: WatchNow | null; shows: WatchShow[];
+  history: { ts: number; started: number; key: string; season: number | null; episode: number | null; seconds: number; position: number; title: string; app: string; kind: string }[];
+  list: { key: string; title: string; kind: string; ivi_id: number | null; poster: string; url: string; about: string; added: number }[];
+  recs: { ts: number; wish: string; items: WatchItem[] };
+}
+
+export interface MusicPlaylists { specials: { id: string; title: string; query: string }[]; own: (MusicItem & { kind: number })[] }
+
+export interface CameraList {
+  sources: CameraSource[];
+  pc: { present: boolean; allowed: boolean };
+  ip: IpCamera[];
+  record: string[]; // какие камеры ПК и устройств пишутся (хранятся сутки)
+}
+
 export interface Invite {
   code: string;
   name: string;
@@ -453,19 +567,48 @@ async function failure(r: Response): Promise<ApiError> {
   return new ApiError(r.status, errorText(r.status, await r.text()));
 }
 
+/** Пауза перед повтором чтения, мс: два повтора — около 5 секунд на «моргнувшую» связь. */
+export const RETRY_DELAYS = [1200, 3500];
+
+/** «Сервер недоступен» с подсказкой: адрес Tailscale без включённого Tailscale на устройстве не открывается. */
+export function unreachable(server: string): string {
+  return /\.ts\.net|\b100\.\d+\.\d+\.\d+/.test(server)
+    ? `Сервер недоступен: ${server}. Проверьте, что Tailscale на этом устройстве включён и подключён.`
+    : `Сервер недоступен: ${server}`;
+}
+
+/** Задаёт приложение: что делать, когда домашний адрес ядра перестал отвечать (переподключить ленту). */
+let onLanLost: (() => void) | undefined;
+export function whenLanLost(fn: () => void): void {
+  onLanLost = fn;
+}
+
 export class Api {
   constructor(private conn: () => Conn) {}
 
   private async req<T>(path: string, init: RequestInit = {}): Promise<T> {
     const c = this.conn();
     let r: Response;
-    try {
-      r = await fetch(httpUrl(c, path), {
-        ...init,
-        headers: { Authorization: `Bearer ${c.token}`, "Content-Type": "application/json" },
-      });
-    } catch (e) {
-      throw new ApiError(0, `Сервер недоступен: ${c.server}`);
+    // чтение повторяем: связь через Tailscale из мобильной сети моргает на секунду-другую
+    const tries = (init.method ?? "GET") === "GET" ? RETRY_DELAYS.length + 1 : 1;
+    for (let i = 0; ; i++) {
+      try {
+        r = await fetch(httpUrl(c, path), {
+          ...init,
+          headers: { Authorization: `Bearer ${c.token}`, "Content-Type": "application/json" },
+        });
+        break;
+      } catch (e) {
+        if (c.lan) {
+          // домашняя сеть не ответила — ушли из дома: дальше через Tailscale, этот же запрос сразу
+          c.lan = "";
+          onLanLost?.();
+          i--;
+          continue;
+        }
+        if (i + 1 >= tries) throw new ApiError(0, unreachable(c.server));
+        await new Promise((ok) => setTimeout(ok, RETRY_DELAYS[i]));
+      }
     }
     if (!r.ok) throw await failure(r);
     const body = await r.text(); // 202 без тела — тоже успех
@@ -479,11 +622,73 @@ export class Api {
     try {
       r = await fetch(httpUrl(c, path), { headers: { Authorization: `Bearer ${c.token}` } });
     } catch (e) {
-      throw new ApiError(0, `Сервер недоступен: ${c.server}`);
+      throw new ApiError(0, unreachable(c.server));
     }
     if (!r.ok) throw await failure(r);
     return r.text();
   }
+
+  cameras = () => this.req<CameraList>("/cameras");
+  watchState = () => this.req<WatchState>("/watch/state");
+  watchRefresh = () => this.post<WatchState>("/watch/refresh", {});
+  watchContinue = (key: string) => this.post<{ text: string }>("/watch/continue", { key });
+  watchOpen = (title: string, ivi_id: number | null) => this.post<{ text: string }>("/watch/open", { title, ivi_id });
+  watchStatus = (key: string, status: "watching" | "finished" | "dropped" | "forget") => this.post<WatchState>("/watch/status", { key, status });
+  watchList = (p: { title?: string; key?: string; ivi_id?: number | null; on: boolean }) => this.post<WatchState>("/watch/list", p);
+  watchNew = (kind: "" | "movie" | "series") => this.req<{ items: WatchItem[] }>(`/watch/new?kind=${kind}`);
+  watchRecommend = (wish: string) => this.post<WatchState["recs"]>("/watch/recommend", { wish });
+  cameraPc = (allow: boolean) => this.post<CameraList>("/cameras/pc", { allow });
+  /** Ссылка на поток с одноразовым билетом (относительная: адрес ядра добавляет вызывающий). */
+  cameraTicket = (source: string) => this.post<{ url: string }>("/cameras/ticket", { source });
+  cameraIpTest = (cam: IpCameraForm) => this.post<{ ok: boolean; preview: string }>("/cameras/ip/test", cam);
+  cameraIpSave = (cam: IpCameraForm) => this.post<CameraList>("/cameras/ip", cam);
+  cameraIpRemove = (id: string) => this.req<CameraList>(`/cameras/ip/${encodeURIComponent(id)}`, { method: "DELETE" });
+  recordings = (camera = "", day = "") =>
+    this.req<Recordings>(`/recordings?camera=${encodeURIComponent(camera)}&day=${encodeURIComponent(day)}`);
+  recordingsToken = () => this.post<{ token: string; ttl: number }>("/recordings/token");
+  recordingsSummary = () => this.post<{ text: string }>("/recordings/summary");
+  cameraControl = (id: string) => this.req<CameraControlState>(`/cameras/ip/${encodeURIComponent(id)}/control`);
+  cameraControlSet = (id: string, key: string, value?: string | number | boolean) =>
+    this.post<CameraControlState & { rebooting?: boolean }>(`/cameras/ip/${encodeURIComponent(id)}/control`, { key, value });
+  /** То же, что голосом: left/right/…, snapshot, mic_on/off, night_*, show — ответ фразой. */
+  cameraDo = (action: string, camera = "", extra: { device?: string; number?: number } = {}) =>
+    this.post<{ text: string }>("/cameras/do", { action, camera, ...extra });
+  recordingsSend = (ids: string[]) => this.post<{ sent: number }>("/recordings/send", { ids });
+  recordingsStrangers = (days = 7) =>
+    this.req<{ items: { id: string; camera: string; ts: number; file: string }[] }>(`/recordings/strangers?days=${days}`);
+  recordingsSnapshots = (camera: string) => this.req<{ files: string[] }>(`/recordings/snapshots?camera=${encodeURIComponent(camera)}`);
+  cameraRecord = (source: string, on: boolean) => this.post<CameraList>("/cameras/record", { source, on });
+  people = () => this.req<{ people: Person[]; sentry: SentrySettings }>("/people");
+  personAdd = (name: string, kind: string) => this.post<{ people: Person[] }>("/people", { name, kind });
+  personPatch = (id: string, patch: { name?: string; notify?: boolean }) =>
+    this.req<{ people: Person[] }>(`/people/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(patch) });
+  personRemove = (id: string) => this.req<{ people: Person[] }>(`/people/${encodeURIComponent(id)}`, { method: "DELETE" });
+  personPhoto = (id: string, data: string) => this.post<{ people: Person[] }>(`/people/${encodeURIComponent(id)}/photo`, { data });
+  personPhotoRemove = (id: string, name: string) =>
+    this.req<{ people: Person[] }>(`/people/${encodeURIComponent(id)}/photo/${encodeURIComponent(name)}`, { method: "DELETE" });
+  sentrySet = (s: Partial<SentrySettings>) => this.post<SentrySettings>("/sentry", s);
+  sentrySensors = () => this.req<{ sensors: PresenceSensor[] }>("/sentry/sensors");
+  notifyTest = () => this.post<{ id: number }>("/notify/test");
+  musicState = () => this.req<MusicState>("/music/state");
+  musicHome = (fresh = false) => this.req<MusicHome>(`/music/home${fresh ? "?fresh=true" : ""}`);
+  musicCollection = (fresh = false) => this.req<MusicCollection>(`/music/collection${fresh ? "?fresh=true" : ""}`);
+  musicOpen = (kind: string, id = "", uid = "") =>
+    this.req<MusicList>(`/music/open?kind=${encodeURIComponent(kind)}&id=${encodeURIComponent(id)}&uid=${encodeURIComponent(uid)}`);
+  musicLyrics = (ref: string) => this.req<{ ref: string; text: string }>(`/music/lyrics?ref=${encodeURIComponent(ref)}`);
+  musicQueue = (p: { action: "jump" | "next" | "add" | "remove" | "shuffle" | "repeat"; index?: number; ref?: string; mode?: string }) =>
+    this.post<MusicState & { text: string }>("/music/queue", p);
+  musicPlay = (p: { query?: string; kind?: string; id?: string; uid?: string; title?: string; start?: number }) =>
+    this.post<MusicState & { text: string }>("/music/play", p);
+  musicControl = (action: string, seconds?: number) => this.post<MusicState & { text: string }>("/music/control", { action, seconds });
+  musicOutput = (output: "pc" | "tv" | "both") => this.post<MusicState>("/music/output", { output });
+  musicOutputs = (outputs: string[]) => this.post<MusicState>("/music/output", { outputs });
+  musicVolume = (p: { level?: number; muted?: boolean }) => this.post<MusicState>("/music/volume", p);
+  musicPlaylists = () => this.req<MusicPlaylists>("/music/playlists");
+  musicSearch = (q: string) => this.req<MusicSearch>(`/music/search?q=${encodeURIComponent(q)}`);
+  musicLike = (ref: string, on: boolean) => this.post<MusicState>("/music/like", { ref, on });
+  musicDislike = (ref: string) => this.post<MusicState & { text: string }>("/music/dislike", { ref, on: true });
+  musicWave = (w: { diversity: string; mood: string; language: string }) => this.post<MusicState & { text: string }>("/music/wave", w);
+  cameraStop = (source: string) => this.post<{ ok: boolean }>(`/cameras/${encodeURIComponent(source)}/stop`);
 
   /** Ошибка приложения → журнал ядра. Работает и без токена (ошибка входа тоже важна). */
   clientLog = (entry: Record<string, unknown>) => this.post<{ ok: boolean }>("/client-log", entry);
@@ -522,7 +727,7 @@ export class Api {
     this.post<{ confirm_id?: string }>(`/runs/${encodeURIComponent(id)}/propose`, { mode, subject });
   discardRun = (id: string) => this.post<unknown>(`/runs/${encodeURIComponent(id)}/discard`);
 
-  me = () => this.req<{ role: Role; user: string; name: string }>("/me");
+  me = () => this.req<{ role: Role; user: string; name: string; lan?: string }>("/me");
   mode = () => this.req<{ mode: AssistantMode; modes: AssistantMode[] }>("/mode");
   setMode = (mode: AssistantMode) => this.post<{ ok: boolean; mode: AssistantMode }>("/mode", { mode });
   access = () => this.req<AccessList>("/access");
@@ -537,6 +742,14 @@ export class Api {
   /** Вход по коду от владельца: токен не нужен, нужен только адрес ядра. */
   redeem = (code: string) =>
     this.req<{ token: string; name: string; role: Role }>("/access/redeem", { method: "POST", body: JSON.stringify({ code }) });
+  /** Вход наоборот: устройство (телевизор) показывает QR, владелец подтверждает с телефона. */
+  pairStart = (name: string) =>
+    this.req<{ code: string; secret: string; expires: number }>("/access/pair/start", { method: "POST", body: JSON.stringify({ name }) });
+  pairPoll = (secret: string) =>
+    this.req<{ state: "pending" | "approved" | "expired"; token?: string; name?: string; role?: Role }>("/access/pair/poll", { method: "POST", body: JSON.stringify({ secret }) });
+  pairInfo = (code: string) => this.req<{ name: string; expires: number; approved: boolean }>(`/access/pair/${encodeURIComponent(code)}`);
+  pairApprove = (code: string, name: string, role: string) =>
+    this.req<{ ok: boolean; name: string; role: Role }>("/access/pair/approve", { method: "POST", body: JSON.stringify({ code, name, role }) });
   homeSay = (id: string, text: string) =>
     this.req<{ ok: boolean }>(`/home/entity/${encodeURIComponent(id)}/say`, { method: "POST", body: JSON.stringify({ text }) });
   homeRemote = (id: string, command: string, repeats = 1) =>
@@ -644,7 +857,7 @@ export class Api {
         body: JSON.stringify({ voice, text }),
       });
     } catch {
-      throw new ApiError(0, `Сервер недоступен: ${c.server}`);
+      throw new ApiError(0, unreachable(c.server));
     }
     if (!r.ok) throw await failure(r);
     return r.blob();

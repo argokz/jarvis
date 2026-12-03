@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { defaultServer, forgetConn, saveConn, storedElsewhere, wsUrl } from "./config";
+import { parseEntry } from "./invite";
+import { parseInsets, watchInsets } from "./insets";
+import { describe as describeJournal } from "./journal";
+import { byHour, gb, kindOf, segmentFor, today } from "./recordings";
+import { Gate, Jitter, callVolume, saveCallVolume, shouldSend } from "./intercom";
+import { cameraAllowed, cameraFacing, deviceId, deviceLabel, frameSize, saveCameraAllowed, saveCameraFacing, showHere } from "./cameras";
+import { defaultServer, forgetConn, TAILNET_SERVER, saveConn, storedElsewhere, wsUrl } from "./config";
 import type { CodeRun, CodeStep, HomeItem } from "./api";
 import {
   appendSteps, busyRun, CHECK_LIMIT, checkPending, costShare, costText, diffLines, driftAction, elapsed, expireChecks, fileNums,
@@ -52,7 +58,12 @@ describe("config", () => {
   });
   it("uses core origin when served from /app", () => {
     expect(defaultServer({ origin: "https://pc.ts.net", pathname: "/app/" })).toBe("https://pc.ts.net");
-    expect(defaultServer({ origin: "http://tauri.localhost", pathname: "/" })).toBe("http://127.0.0.1:8000");
+    expect(defaultServer({ origin: "http://tauri.localhost", pathname: "/" }, "Mozilla/5.0 (X11; Linux x86_64)")).toBe("http://127.0.0.1:8000");
+  });
+  it("phone app goes to the core through the tailnet", () => {
+    const android = "Mozilla/5.0 (Linux; Android 15; Pixel 8) AppleWebKit/537.36 Chrome/140 Mobile Safari/537.36";
+    expect(defaultServer({ origin: "http://tauri.localhost", pathname: "/" }, android)).toBe(TAILNET_SERVER);
+    expect(defaultServer({ origin: "https://pc.ts.net", pathname: "/app/" }, android)).toBe("https://pc.ts.net");
   });
 });
 
@@ -138,6 +149,168 @@ describe("format", () => {
   });
 });
 
+describe("intercom sound quality", () => {
+  it("does not send room hiss, sends speech and keeps word endings", () => {
+    const g = new Gate();
+    let t = 0;
+    for (let i = 0; i < 100; i++) expect(g.pass(0.003, (t += 20))).toBe(false); // тихое шипение
+    expect(g.pass(0.05, (t += 20))).toBe(true); // голос
+    expect(g.pass(0.003, (t += 200))).toBe(true); // пауза между словами — ещё шлём
+    expect(g.pass(0.003, (t += 300))).toBe(false); // замолчал — тишину не шлём
+  });
+  it("plays network chunks smoothly: a reserve first, then back to back", () => {
+    const j = new Jitter();
+    const chunk = () => new Int16Array(320); // 20 мс
+    for (let i = 0; i < 3; i++) j.push(chunk());
+    expect(j.take(10)).toBeNull(); // копим до 80 мс
+    j.push(chunk());
+    const first = j.take(10)!;
+    expect(first.pcm.length).toBe(1280);
+    expect(first.at).toBeCloseTo(10.15); // запас 150 мс
+    for (let i = 0; i < 4; i++) j.push(chunk());
+    expect(j.take(10.05)!.at).toBeCloseTo(10.23); // встык за первым
+    j.push(chunk());
+    expect(j.take(20, true)!.at).toBeCloseTo(20.15); // была пауза — снова запас
+  });
+});
+
+describe("intercom volume", () => {
+  it("is louder by default, stays within 1–5 and is remembered", () => {
+    const m = new Map<string, string>();
+    const s = { getItem: (k: string) => m.get(k) ?? null, setItem: (k: string, v: string) => void m.set(k, v) };
+    expect(callVolume(s)).toBe(3);
+    expect(saveCallVolume(9, s)).toBe(5);
+    expect(callVolume(s)).toBe(5);
+    expect(saveCallVolume(0, s)).toBe(1);
+  });
+});
+
+describe("intercom: who sends sound", () => {
+  it("the caller talks only while holding the button", () => {
+    expect(shouldSend("caller", true, 0, 1000)).toBe(true);
+    expect(shouldSend("caller", false, 0, 1000)).toBe(false);
+  });
+  it("the other side is heard, except while the caller's voice is playing there (no echo)", () => {
+    expect(shouldSend("callee", false, 0, 10_000)).toBe(true);
+    expect(shouldSend("callee", false, 9_900, 10_000)).toBe(false);
+  });
+});
+
+describe("camera recordings", () => {
+  const segs = [
+    { file: "a.mp4", start: 1000, end: 1600, size: 1, live: false },
+    { file: "b.mp4", start: 1600, end: 2200, size: 1, live: true },
+  ];
+  it("finds the segment of an event and starts a little earlier", () => {
+    expect(segmentFor(segs, 1700)).toEqual({ seg: segs[1], offset: 97 });
+    expect(segmentFor(segs, 1001)?.offset).toBe(0);
+    expect(segmentFor(segs, 500)).toBeNull();
+  });
+  it("formats sizes and dates", () => {
+    expect(gb(1.5 * 1024 ** 3)).toBe("1.5 ГБ");
+    expect(gb(30 * 1024 ** 3)).toBe("30 ГБ");
+    expect(today(new Date(2026, 11, 1))).toBe("2026-12-01");
+  });
+});
+
+describe("show the camera on the right screen", () => {
+  const pc = { label: "Компьютер", desktop: true, visible: false };
+  const tab = { label: "Планшет", desktop: false, visible: true };
+  it("goes where it was asked", () => {
+    expect(showHere({ device: "на планшете".replace("на ", "") }, tab)).toBe(true);
+    expect(showHere({ device: "планшет" }, pc)).toBe(false);
+    const tvMe = { label: "Телевизор", desktop: false, visible: false };
+    expect(showHere({ device: "на телевизоре".replace("на ", "") }, tvMe)).toBe(true);
+    expect(showHere({ device: "тв" }, tvMe)).toBe(true);
+    expect(showHere({ device: "тв" }, tab)).toBe(false);
+    expect(showHere({ device: "компьютер" }, pc)).toBe(true);
+  });
+  it("voice from the PC goes to the PC, a request from the app — to the open app", () => {
+    expect(showHere({ channel: "voice" }, pc)).toBe(true);
+    expect(showHere({ channel: "voice" }, tab)).toBe(false);
+    expect(showHere({ channel: "app" }, tab)).toBe(true);
+    expect(showHere({ channel: "app" }, { ...tab, visible: false })).toBe(false);
+  });
+});
+
+describe("camera of this device", () => {
+  const mem = () => {
+    const m = new Map<string, string>();
+    return { getItem: (k: string) => m.get(k) ?? null, setItem: (k: string, v: string) => void m.set(k, v) };
+  };
+  it("is off until allowed here, and remembers the side", () => {
+    const s = mem();
+    expect(cameraAllowed(s)).toBe(false);
+    saveCameraAllowed(true, s);
+    expect(cameraAllowed(s)).toBe(true);
+    expect(cameraFacing(s)).toBe("environment");
+    saveCameraFacing("user", s);
+    expect(cameraFacing(s)).toBe("user");
+  });
+  it("keeps one device id and names the device for the list", () => {
+    const s = mem();
+    const first = deviceId(s, () => "abcd1234");
+    expect(deviceId(s, () => "other999")).toBe(first);
+    expect(deviceLabel("Mozilla/5.0 (Linux; Android 12; TGR-W09)", 866)).toBe("Планшет");
+    expect(deviceLabel("Mozilla/5.0 (Linux; Android 12; CET-LX9)", 377, "Кухня")).toBe("Телефон · Кухня");
+    expect(deviceLabel("Mozilla/5.0 (X11; Linux x86_64)", 1920)).toBe("Компьютер");
+    expect(deviceLabel("Mozilla/5.0 (Linux; Android 14; MiTV-MOEU1)", 1080, "", true)).toBe("Телевизор");
+  });
+  it("scales frames down keeping proportions", () => {
+    expect(frameSize(1920, 1080)).toEqual([960, 540]);
+    expect(frameSize(720, 1280)).toEqual([540, 960]);
+    expect(frameSize(640, 480)).toEqual([640, 480]);
+  });
+});
+
+describe("camera journal", () => {
+  it("names camera actions and costs in plain words", () => {
+    expect(describeJournal({ kind: "tool", name: "camera_record", text: '{"source": "pc", "on": true}' }).title).toBe("Вебкамера ПК — запись включена");
+    expect(describeJournal({ kind: "tool", name: "intercom_call", text: "{}" }).title).toBe("Разговор с устройством");
+    expect(describeJournal({ kind: "summary", name: "", text: '{"cost_usd": 0.000606}' })).toMatchObject({ title: "Сводка по камерам", detail: "$0.0006" });
+  });
+});
+
+describe("system bar insets from the Android shell", () => {
+  it("parses what the shell sends and ignores junk", () => {
+    expect(parseInsets("24,0,16.5,0")).toEqual({ top: 24, right: 0, bottom: 16.5, left: 0 });
+    expect(parseInsets("x,-3")).toEqual({ top: 0, right: 0, bottom: 0, left: 0 });
+  });
+  it("sets CSS variables and follows changes; without the bridge does nothing", () => {
+    const set: Record<string, string> = {};
+    const root = { style: { setProperty: (k: string, v: string) => (set[k] = v) } } as unknown as HTMLElement;
+    let raw = "30,0,0,0";
+    const host = new EventTarget() as EventTarget & { JarvisInsets?: { get(): string } };
+    host.JarvisInsets = { get: () => raw };
+    watchInsets(root, host);
+    expect(set["--inset-top"]).toBe("30px");
+    raw = "40,0,20,0";
+    host.dispatchEvent(new Event("jarvis:insets"));
+    expect([set["--inset-top"], set["--inset-bottom"]]).toEqual(["40px", "20px"]);
+    const bare: Record<string, string> = {};
+    watchInsets({ style: { setProperty: (k: string, v: string) => (bare[k] = v) } } as unknown as HTMLElement, new EventTarget());
+    expect(bare).toEqual({});
+  });
+});
+
+describe("single sign-in field", () => {
+  const S = "https://pc.ts.net";
+  it("takes a scanned or pasted invite link with its own core address", () => {
+    expect(parseEntry("https://home.ts.net/app/#join=ABCD-EFGH", S)).toEqual({ server: "https://home.ts.net", code: "ABCD-EFGH" });
+    expect(parseEntry("https://home.ts.net/app/", S)).toBeNull();
+  });
+  it("takes a typed code however it was typed", () => {
+    expect(parseEntry(" abcd efgh ", S)).toEqual({ server: S, code: "ABCD-EFGH" });
+    expect(parseEntry("ABCD-EFGH", S)).toEqual({ server: S, code: "ABCD-EFGH" });
+  });
+  it("takes a long owner token and refuses junk", () => {
+    const token = "x".repeat(20) + "_-Yz09";
+    expect(parseEntry(token, S)).toEqual({ server: S, token });
+    expect(parseEntry("ABC", S)).toBeNull();
+    expect(parseEntry("два слова тут", S)).toBeNull();
+  });
+});
+
 describe("desktop shell bridge", () => {
   it("is absent in a browser: calls return empty values instead of failing", async () => {
     const d = new Desktop({});
@@ -162,6 +335,13 @@ describe("desktop shell bridge", () => {
     await d.setAutostart(true);
     expect(calls[calls.length - 1]).toEqual(["plugin:autostart|enable", undefined]);
     await expect(d.serviceAction("jarvis-x", "start")).rejects.toThrow("not found");
+  });
+  it("knows a phone shell: no owner's PC behind it", () => {
+    const invoke = async () => null;
+    const phone = { userAgent: "Mozilla/5.0 (Linux; Android 12; CET-LX9) AppleWebKit/537.36 Chrome/114 Mobile Safari/537.36" };
+    expect(new Desktop({ __TAURI__: { core: { invoke } }, navigator: phone }).mobile).toBe(true);
+    expect(new Desktop({ __TAURI__: { core: { invoke } }, navigator: { userAgent: "Mozilla/5.0 (X11; Linux x86_64)" } }).mobile).toBe(false);
+    expect(new Desktop({ navigator: phone }).mobile).toBe(false); // браузер на телефоне — не оболочка
   });
 });
 
@@ -264,7 +444,7 @@ describe("design tokens", () => {
   });
   it("turns tokens into CSS variables", () => {
     const vars = cssVars();
-    expect(vars["--bg"]).toBe("#0F1115");
+    expect(vars["--bg"]).toBe(tokens.color.bg);
     expect(vars["--motion"]).toMatch(/ms ease-out$/);
     const set: Record<string, string> = {};
     applyTokens({ style: { setProperty: (k, v) => (set[k] = v) } });
@@ -1139,5 +1319,92 @@ describe("light theme and markdown", () => {
     await v.sendText("расскажи сказку");
     sock.emit({ type: "barge", turn: 1, text: "клод хватит", command: "хватит", stop: true });
     expect(gotBarge).toEqual({ command: "хватит", stop: true });
+  });
+});
+
+import { pairCode, pairLink } from "./invite";
+describe("вход наоборот (QR на телевизоре)", () => {
+  it("код из QR и набранный руками", () => {
+    const link = pairLink("https://core.example/", "ABCD-EFGH");
+    expect(link).toBe("https://core.example/app/#pair=ABCD-EFGH");
+    expect(pairCode(link)).toBe("ABCD-EFGH");
+    expect(pairCode("abcd efgh")).toBe("ABCD-EFGH");
+    expect(pairCode("https://core.example/app/#join=ABCD-EFGH")).toBe("");
+  });
+});
+
+describe("camera history filters", () => {
+  const ev = (start: number, labels: string[] = [], who: string[] = []) =>
+    ({ id: String(start), camera: "c", start, end: start + 5, peak: 0.1, thumb: true, note: "", labels, who });
+  it("tells people, animals, vehicles and plain motion apart", () => {
+    expect(kindOf(ev(1, ["2 человека", "машина"]))).toBe("people");
+    expect(kindOf(ev(1, [], ["Мама"]))).toBe("people");
+    expect(kindOf(ev(1, ["кошка"]))).toBe("animals");
+    expect(kindOf(ev(1, ["автобус ×2"]))).toBe("vehicles");
+    expect(kindOf(ev(1))).toBe("motion");
+  });
+  it("groups by hour, newest first", () => {
+    const t = new Date(2026, 11, 2, 18, 5).getTime() / 1000;
+    const groups = byHour([ev(t), ev(t + 3600), ev(t + 60)]);
+    expect(groups.map(([h, list]) => [h, list.length])).toEqual([["19:00", 1], ["18:00", 2]]);
+  });
+});
+
+describe("camera shots in chat", () => {
+  it("turns [[cam:ID]] lines into image blocks", async () => {
+    const { parseBlocks } = await import("./markdown");
+    const b = parseBlocks("Вот кадры:\n[[cam:1796218438-40db]] Улица · 18:33\n- [[cam:1796218415-e775]]\nГотово");
+    expect(b.map((x) => x.kind)).toEqual(["paragraph", "cam", "cam", "paragraph"]);
+    expect(b[1]).toEqual({ kind: "cam", id: "1796218438-40db", caption: "Улица · 18:33" });
+  });
+});
+
+describe("unreachable core", () => {
+  it("hints at Tailscale for tailnet addresses", async () => {
+    const { unreachable } = await import("./api");
+    expect(unreachable("https://hatboy-linux.tail0cf17.ts.net")).toMatch(/Tailscale на этом устройстве/);
+    expect(unreachable("http://192.168.0.37:8010")).toBe("Сервер недоступен: http://192.168.0.37:8010");
+  });
+});
+
+import { streamUrl } from "./musicOut";
+describe("музыка на устройстве", () => {
+  it("поток трека — через ядро по одноразовому ключу", () => {
+    expect(streamUrl("https://core.ts.net/", "a b")).toBe("https://core.ts.net/music/tv/a%20b");
+  });
+});
+
+import { probeLan } from "./lan";
+import { base as coreBase } from "./config";
+describe("ядро дома — напрямую", () => {
+  it("запросы идут на домашний адрес, если он проверен", () => {
+    expect(coreBase({ server: "https://pc.ts.net/", token: "t" })).toBe("https://pc.ts.net");
+    expect(coreBase({ server: "https://pc.ts.net/", token: "t", lan: "http://192.168.0.37:8010" })).toBe("http://192.168.0.37:8010");
+  });
+  it("проверка: только домашние адреса и быстрый ответ", async () => {
+    const ok = (async () => new Response("{}")) as unknown as typeof fetch;
+    const never = ((_u: string, init: RequestInit) => new Promise((_, no) => init.signal?.addEventListener("abort", () => no(new Error("abort"))))) as unknown as typeof fetch;
+    expect(await probeLan("http://192.168.0.37:8010", 50, ok)).toBe(true);
+    expect(await probeLan("http://192.168.0.37:8010", 20, never)).toBe(false);
+    expect(await probeLan("https://evil.example.com", 50, ok)).toBe(false);   // чужой адрес не берём
+  });
+});
+
+import { goBack } from "./back";
+describe("кнопка «Назад»", () => {
+  it("сначала закрывает окно, потом ведёт в «Чат», потом отдаёт выход системе", () => {
+    let tab = "cameras";
+    let closed = 0;
+    const shown = { getClientRects: () => [1] };
+    const closeBtn = { click: () => closed++ };
+    let modals: unknown[] = [{ ...shown, querySelector: () => closeBtn, click: () => undefined }];
+    const doc = { querySelectorAll: (sel: string) => (sel.includes("aria-modal") ? modals : []) } as unknown as Document;
+    const opts = { tab: () => tab, home: () => (tab = "chat") };
+    expect(goBack(opts, doc)).toBe(true);
+    expect(closed).toBe(1);
+    modals = [];
+    expect(goBack(opts, doc)).toBe(true);
+    expect(tab).toBe("chat");
+    expect(goBack(opts, doc)).toBe(false);
   });
 });

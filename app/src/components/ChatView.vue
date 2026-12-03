@@ -15,6 +15,8 @@ interface DraftFile extends ChatAttachment {
 
 const MAX_FILES = 4;
 const MAX_BYTES = 5 * 1024 * 1024;
+const MAX_OFFICE = 20 * 1024 * 1024; // Word, Excel — только на печать и в папку, модели их не показать
+const OFFICE = /\.(docx?|odt|rtf|xlsx?|ods|pptx?|odp)$/i;
 
 const draft = ref("");
 const files = ref<DraftFile[]>([]);
@@ -56,8 +58,9 @@ async function addFiles(picked: FileList | File[]) {
       state.voice.error = `Не больше ${MAX_FILES} вложений за один раз`;
       break;
     }
-    if (f.size > MAX_BYTES) {
-      state.voice.error = `Файл «${f.name}» больше 5 МБ`;
+    const office = OFFICE.test(f.name);
+    if (f.size > (office ? MAX_OFFICE : MAX_BYTES)) {
+      state.voice.error = `Файл «${f.name}» больше ${office ? 20 : 5} МБ`;
       continue;
     }
     try {
@@ -110,6 +113,12 @@ function removeFile(idx: number) {
 }
 
 const canSend = computed(() => (!!draft.value.trim() || files.value.length > 0) && !state.sending);
+
+/** «Распечатать»: отправить прикреплённое с просьбой напечатать — ассистент спросит подтверждение. */
+async function printFiles() {
+  if (!draft.value.trim()) draft.value = files.value.length > 1 ? "Распечатай эти файлы" : "Распечатай это";
+  await submit();
+}
 
 async function submit() {
   const text = draft.value.trim();
@@ -208,7 +217,7 @@ const assistantName = computed(() => state.report?.name || state.assistant || "J
       <div class="drop-card">
         <Icon name="paperclip" :size="26" />
         <b>Перетащите файлы сюда</b>
-        <span class="small muted">Картинки, PDF и текстовые документы до 5 МБ</span>
+        <span class="small muted">Картинки, PDF и тексты до 5 МБ, документы Word и Excel до 20 МБ — можно перетащить сюда; «🖨» распечатает</span>
       </div>
     </div>
 
@@ -283,6 +292,7 @@ const assistantName = computed(() => state.report?.name || state.assistant || "J
               <Icon name="close" :size="13" />
             </button>
           </div>
+          <button type="button" class="small print-btn" :disabled="state.sending" title="Отправить и распечатать — ассистент спросит подтверждение" @click="printFiles">🖨 Распечатать</button>
         </div>
 
         <textarea
@@ -300,7 +310,7 @@ const assistantName = computed(() => state.report?.name || state.assistant || "J
           type="file"
           multiple
           hidden
-          accept="image/*,.pdf,.txt,.md,.csv,.json,.yaml,.yml,.toml,.log,.py,.ts,.js,.vue,.rs,.sh,.sql,.xml,.html"
+          accept="image/*,.pdf,.txt,.md,.csv,.json,.yaml,.yml,.toml,.log,.py,.ts,.js,.vue,.rs,.sh,.sql,.xml,.html,.doc,.docx,.odt,.rtf,.xls,.xlsx,.ods,.ppt,.pptx,.odp"
           @change="onPick"
         />
 
@@ -440,6 +450,7 @@ const assistantName = computed(() => state.report?.name || state.assistant || "J
 }
 .att-thumb { width: 26px; height: 26px; object-fit: cover; border-radius: 6px; flex: none; }
 .att-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.print-btn { min-height: 34px; border-radius: 10px; }
 .att-del { padding: 3px; min-width: 22px; min-height: 22px; border-radius: 6px; color: var(--muted); }
 
 .composer-box textarea {
@@ -472,4 +483,15 @@ const assistantName = computed(() => state.report?.name || state.assistant || "J
 @keyframes pulse-rec { 50% { box-shadow: 0 0 0 6px color-mix(in srgb, var(--danger) 30%, transparent); } }
 @keyframes pulse-ok { 50% { box-shadow: 0 0 0 5px color-mix(in srgb, var(--ok) 26%, transparent); } }
 .hint { text-align: center; font-size: 12px; }
+
+/* Телефон: всё в одну строку — режимы значками, а 🎙 крупная: голосом здесь пользуются чаще, чем клавиатурой */
+@media (max-width: 520px) {
+  .composer-wrap { padding: 4px 10px 6px; }
+  .bar { flex-wrap: nowrap; }
+  .mode-pill { padding: 0 10px; }
+  .mode-pill span { display: none; }
+  .send-btn { width: 44px; height: 44px; min-width: 44px; }
+  .mic { width: 52px; height: 52px; min-width: 52px; border-radius: 16px; border-color: var(--accent); color: var(--accent); }
+  .mic :deep(svg) { width: 24px; height: 24px; }
+}
 </style>

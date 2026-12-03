@@ -1,15 +1,21 @@
 /* Цвета, радиус и скорость анимаций задаёт src/tokens.json (см. lib/tokens.ts). */
 :root {
   color-scheme: dark;
-  --line-strong: color-mix(in srgb, var(--text) 15%, transparent);
-  --glass: color-mix(in srgb, var(--bg) 80%, transparent);
-  --surface-glass: color-mix(in srgb, var(--surface) 84%, transparent);
-  --shadow-sm: 0 1px 2px rgb(0 0 0 / 0.18), inset 0 1px 0 rgb(255 255 255 / 0.04);
+  /* безопасные поля: системные (env) или от оболочки Android (lib/insets.ts) — что больше */
+  --safe-top: max(env(safe-area-inset-top, 0px), var(--inset-top, 0px));
+  --safe-bottom: max(env(safe-area-inset-bottom, 0px), var(--inset-bottom, 0px));
+  --safe-left: max(env(safe-area-inset-left, 0px), var(--inset-left, 0px));
+  --safe-right: max(env(safe-area-inset-right, 0px), var(--inset-right, 0px));
+  --line-strong: color-mix(in srgb, var(--text) 24%, var(--bg));
+  /* Панели — плотные, без полупрозрачности и размытия: текст под ними не просвечивает, границы читаются */
+  --glass: var(--bg);
+  --surface-glass: var(--surface);
+  --shadow-sm: 0 1px 2px rgb(0 0 0 / 0.22);
   --shadow-md: 0 10px 28px -6px rgb(0 0 0 / 0.34), 0 2px 8px -2px rgb(0 0 0 / 0.2);
   --shadow-lg: 0 24px 56px -12px rgb(0 0 0 / 0.55), 0 6px 16px -4px rgb(0 0 0 / 0.26);
 }
 :root[data-theme="light"] {
-  --line-strong: color-mix(in srgb, var(--text) 18%, transparent);
+  --line-strong: color-mix(in srgb, var(--text) 20%, var(--bg));
   --shadow-sm: 0 1px 3px rgb(15 23 42 / 0.05), 0 1px 2px rgb(15 23 42 / 0.03);
   --shadow-md: 0 10px 26px -6px rgb(15 23 42 / 0.1), 0 2px 6px -1px rgb(15 23 42 / 0.05);
   --shadow-lg: 0 24px 52px -12px rgb(15 23 42 / 0.18), 0 6px 16px -4px rgb(15 23 42 / 0.08);
@@ -17,8 +23,11 @@
 
 * { box-sizing: border-box; }
 html, body, #app { height: 100%; margin: 0; }
+/* до применения темы — цвет тёмного фона из tokens.json, чтобы при запуске не мигало белым;
+   раньше он стоял прямо в <body style>, перебивал тему, и фон страниц был почти чёрным всегда */
+html { background: var(--bg, #1B1E24); }
 body {
-  background: var(--bg);
+  background: var(--bg, #1B1E24);
   color: var(--text);
   font: 15px/1.48 Inter, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   font-variant-numeric: tabular-nums;
@@ -62,9 +71,12 @@ button {
     transform 100ms ease,
     opacity var(--motion);
 }
+/* наведение — только там, где есть мышь: на сенсорном экране подсветка «залипала» после касания */
+@media (hover: hover) {
 button:hover:not(:disabled) {
   background: var(--surface-2);
   border-color: var(--line-strong);
+}
 }
 button:active:not(:disabled) { transform: scale(0.98); }
 button:disabled { opacity: 0.48; cursor: default; box-shadow: none; }
@@ -81,6 +93,14 @@ button.primary:hover:not(:disabled) {
   border-color: var(--accent);
   filter: brightness(1.07);
   box-shadow: 0 4px 14px color-mix(in srgb, var(--accent) 42%, transparent);
+}
+/* неактивная главная кнопка — нейтральная, а не «выцветший акцент»: сразу видно, что нажать пока нельзя */
+button.primary:disabled {
+  background: var(--surface-2);
+  border-color: var(--line);
+  color: var(--muted);
+  box-shadow: none;
+  opacity: 1;
 }
 button.danger {
   color: var(--danger);
@@ -100,18 +120,18 @@ button.ghost:hover:not(:disabled) {
   border-color: transparent;
 }
 
-input:not([type="checkbox"]):not([type="range"]), textarea, select {
+input:not([type="checkbox"]):not([type="radio"]):not([type="range"]), textarea, select {
   width: 100%;
   border: 1px solid var(--line);
-  background: color-mix(in srgb, var(--surface) 88%, var(--bg));
+  background: var(--bg);
   border-radius: 11px;
   padding: 10px 13px;
   transition: border-color var(--motion), box-shadow var(--motion), background-color var(--motion);
 }
-input:not([type="checkbox"]):not([type="range"]):hover, textarea:hover, select:hover {
+input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):hover, textarea:hover, select:hover {
   border-color: var(--line-strong);
 }
-input:not([type="checkbox"]):not([type="range"]):focus, textarea:focus, select:focus {
+input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):focus, textarea:focus, select:focus {
   outline: none;
   border-color: var(--accent);
   background: var(--surface);
@@ -121,6 +141,14 @@ button:focus-visible, input[type="checkbox"]:focus-visible, input[type="range"]:
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
+
+/* Телевизор: фокус видно с дивана — толстая рамка и лёгкое увеличение того, что выбрано пультом */
+html.tv :is(button, a[href], input, select, textarea, [tabindex]):focus {
+  outline: 3px solid var(--accent);
+  outline-offset: 3px;
+  box-shadow: 0 0 0 7px color-mix(in srgb, var(--accent) 25%, transparent);
+}
+html.tv button:focus { transform: scale(1.04); transition: transform 0.12s; }
 
 /* Современные тумблеры вместо системных флажков */
 input[type="checkbox"] {

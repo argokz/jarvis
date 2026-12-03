@@ -57,7 +57,7 @@ async function help() {
 </template>
 
 <style scoped>
-.simple { height: 100%; display: flex; flex-direction: column; padding-top: env(safe-area-inset-top); }
+.simple { height: 100%; display: flex; flex-direction: column; padding-top: var(--safe-top); }
 header { display: flex; align-items: center; gap: 12px; padding: 12px 20px; border-bottom: 1px solid var(--line); }
 header strong { font-size: 20px; margin-right: auto; }
 .status { font-size: 14px; color: var(--muted); display: flex; align-items: center; gap: 6px; }
@@ -71,7 +71,7 @@ h2 { margin: 0 0 10px; font-size: 20px; }
 @media (max-width: 479px) { .grid { grid-template-columns: 1fr; } }
 .banner { padding: 12px 14px; border-radius: 12px; background: color-mix(in srgb, var(--danger) 16%, transparent); font-size: 16px; }
 .empty { font-size: 16px; display: flex; flex-direction: column; gap: 12px; align-items: center; }
-footer { padding: 12px 20px calc(14px + env(safe-area-inset-bottom)); border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: 8px; }
+footer { padding: 12px 20px calc(14px + var(--safe-bottom)); border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: 8px; }
 .help { min-height: 60px; font-size: 20px; border-radius: 16px; background: var(--surface-2); }
 .called { text-align: center; font-size: 16px; }
 </style>

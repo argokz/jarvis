@@ -130,37 +130,31 @@ function fill(): string {
 .tile.heat { --tone: var(--heat); }
 .tile.cool { --tone: var(--cool); }
 
+/* Уровень (яркость, громкость) — плотная заливка цветом устройства слева направо, без полупрозрачности */
 .tile::before {
   content: ""; position: absolute; inset: 0 auto 0 0; width: var(--fill); z-index: -1;
-  background: linear-gradient(
-    90deg,
-    color-mix(in srgb, var(--tone) 24%, transparent),
-    color-mix(in srgb, var(--tone) 13%, transparent)
-  );
+  background: color-mix(in srgb, var(--tone) 20%, var(--surface));
   transition: width var(--motion);
 }
 .tile.drag::before { transition: none; }
-.tile.on {
-  border-color: color-mix(in srgb, var(--tone) 50%, transparent);
-  box-shadow: 0 4px 16px -4px color-mix(in srgb, var(--tone) 22%, transparent), var(--shadow-sm);
-}
-.tile:not(.on) .text b { color: var(--muted); }
-.tile:not(.on) .icon { filter: grayscale(1); opacity: 0.62; }
-.tile.gone { opacity: 0.48; }
+/* Включено — рамка и значок в цвете устройства; выключено — нейтрально, но имя читается так же */
+.tile.on { border-color: color-mix(in srgb, var(--tone) 60%, var(--surface)); }
+.tile:not(.on) .icon { filter: grayscale(1); opacity: 0.75; }
+.tile.gone { opacity: 0.5; }
 .tile.waits { opacity: 0.85; }
-.tile:hover { background: var(--surface-2); border-color: var(--line-strong); }
-.tile.on:hover { border-color: color-mix(in srgb, var(--tone) 68%, transparent); }
+@media (hover: hover) { .tile:hover { border-color: var(--line-strong); } }
+@media (hover: hover) { .tile.on:hover { border-color: var(--tone); } }
 .tile:active { transform: scale(0.98); }
 .tile:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 .icon-box {
   width: 38px; height: 38px; border-radius: 11px; flex: none;
   display: flex; align-items: center; justify-content: center;
-  background: color-mix(in srgb, var(--surface-2) 80%, transparent);
+  background: var(--surface-2);
   transition: background-color var(--motion);
 }
 .tile.on .icon-box {
-  background: color-mix(in srgb, var(--tone) 22%, var(--surface));
+  background: color-mix(in srgb, var(--tone) 32%, var(--surface));
 }
 .icon { font-size: 21px; line-height: 1; transition: filter var(--motion), opacity var(--motion); }
 
@@ -196,5 +190,17 @@ function fill(): string {
   padding: 0; color: var(--muted); border-radius: 10px;
 }
 .more:hover { color: var(--text); }
+/* Телефон и планшет: плитка в сетке ~160–200 px, и в строку «иконка + имя + ⋯» имени оставалось ~60 px —
+   названия рвались посреди слова. Иконка — сверху, имя — во всю ширину плитки под ней. */
+@media (max-width: 899px) {
+  .tile:not(.big) {
+    flex-direction: column; align-items: flex-start; gap: 8px;
+    min-height: 104px; padding: 10px 12px 12px;
+  }
+  .tile:not(.big) .icon-box { width: 36px; height: 36px; border-radius: 11px; }
+  .tile:not(.big) .text { width: 100%; }
+  .tile:not(.big) .text b { hyphens: auto; overflow-wrap: break-word; }
+  .tile:not(.big) .text small { padding-right: 16px; }
+}
 @media (prefers-reduced-motion: reduce) { .tile, .tile::before, .sync-dot { transition: none; animation: none; } }
 </style>

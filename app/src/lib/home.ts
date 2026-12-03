@@ -157,7 +157,7 @@ export function iconOf(i: HomeItem): string {
     light: "💡", fan: "🌀", cover: "🪟", climate: "🌡", vacuum: "🧹", humidifier: "💧", scene: "✨", script: "▶️", button: "🔘", remote: "📺",
   };
   if (i.domain === "media_player") return i.kind === "tv" || /(^|\s)(tv|тв|телевизор)/i.test(i.name) ? "📺" : "🔊";
-  if (i.domain === "switch" || i.domain === "input_boolean") return i.kind === "outlet" ? "🔌" : "⏻";
+  if (i.domain === "switch" || i.domain === "input_boolean") return i.kind === "outlet" ? "🔌" : "🔘"; // «⏻» нет в шрифтах Android — плитка была пустой
   if (i.domain === "sensor" || i.domain === "binary_sensor") {
     const byKind: Record<string, string> = {
       temperature: "🌡", humidity: "💧", battery: "🔋", power: "⚡", energy: "⚡", door: "🚪", window: "🪟",

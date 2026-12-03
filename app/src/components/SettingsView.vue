@@ -3,14 +3,13 @@ import { computed, reactive, ref } from "vue";
 import { Api } from "../lib/api";
 import { desktop } from "../lib/desktop";
 import {
-  adoptLocal, connect, newSession, setDeviceRoom, setStealthNotify, setTheme, signOut, state, updateConn,
+  adoptLocal, api, connect, newSession, setDeviceRoom, setNotify, setStealthNotify, setTheme, signOut, state, updateConn,
 } from "../lib/state";
 import type { ThemeMode } from "../lib/tokens";
 import AccessView from "./AccessView.vue";
 import CodeSettings from "./CodeSettings.vue";
 import CoreSettings from "./CoreSettings.vue";
 import Icon, { type IconName } from "./Icon.vue";
-import SignInForm from "./SignInForm.vue";
 
 const emit = defineEmits<{ saved: [] }>();
 const props = defineProps<{ tokenOnly?: boolean }>();
@@ -76,6 +75,11 @@ async function reset() {
           <span>{{ t.label }}</span>
         </button>
       </div>
+      <label v-if="state.notifyBridge" class="stealth-row">
+        <input type="checkbox" :checked="state.notifyOn" @change="setNotify(($event.target as HTMLInputElement).checked)" />
+        <span>Уведомления на этом устройстве — камеры, будильники, подтверждения, даже когда приложение закрыто</span>
+      </label>
+      <button v-if="state.notifyBridge && state.notifyOn" type="button" class="small notify-test" @click="api.notifyTest()">Проверить уведомление</button>
       <label class="stealth-row">
         <input
           type="checkbox"
@@ -109,8 +113,10 @@ async function reset() {
     <CoreSettings v-if="!props.tokenOnly && state.role === 'owner' && state.conn.token" />
     <CodeSettings v-if="!props.tokenOnly && state.role === 'owner' && state.conn.token" />
 
-    <form v-if="props.tokenOnly || state.role === 'owner'" class="card form" @submit.prevent="save">
-      <b>Подключение к ядру</b>
+    <!-- одно место для подключения этого устройства; телефоны и других людей подключают выше, кодом и QR -->
+    <details v-if="props.tokenOnly || state.role === 'owner'" class="card form conn" :open="props.tokenOnly">
+      <summary><b>Это устройство: подключение к ядру</b> <span class="small muted">{{ state.conn.server }}</span></summary>
+      <form class="form" @submit.prevent="save">
       <label>
         <span>Адрес ядра</span>
         <input v-model="form.server" placeholder="https://pc.tailnet.ts.net" autocomplete="url" inputmode="url" />
@@ -122,13 +128,8 @@ async function reset() {
       <button class="primary" :disabled="busy || !form.server || !form.token">Сохранить и подключиться</button>
       <button v-if="desktop.present" type="button" :disabled="busy" @click="local">Взять настройки с этого компьютера</button>
       <div v-if="check" class="small">{{ check }}</div>
-    </form>
-
-    <div v-if="!props.tokenOnly && state.role === 'owner'" class="card form">
-      <b>Войти по коду</b>
-      <span class="small muted">Если это устройство должно работать не как владелец, а по коду, выданному владельцем.</span>
-      <SignInForm />
-    </div>
+      </form>
+    </details>
 
     <div v-if="!props.tokenOnly && state.role === 'owner'" class="card form">
       <b>Разговор</b>
@@ -149,8 +150,10 @@ async function reset() {
 
 <style scoped>
 .form { display: flex; flex-direction: column; gap: 12px; }
+.conn summary { cursor: pointer; display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; }
 p { margin: 0; }
 label { display: flex; flex-direction: column; gap: 5px; font-size: 13px; color: var(--muted); }
+.notify-test { align-self: flex-start; }
 label.stealth-row { flex-direction: row; align-items: center; gap: 10px; cursor: pointer; color: var(--text); padding-top: 2px; }
 ul { padding-left: 18px; margin: 6px 0 0; display: flex; flex-direction: column; gap: 4px; }
 code { font-size: 12px; padding: 1px 5px; border-radius: 5px; background: var(--surface-2); }

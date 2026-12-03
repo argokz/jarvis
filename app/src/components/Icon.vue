@@ -7,7 +7,7 @@ export type IconName =
   | "chat" | "home" | "features" | "tasks" | "scenarios" | "projects" | "settings" | "more"
   | "send" | "bolt" | "ear" | "mic" | "stop" | "plus" | "refresh" | "search" | "close"
   | "sun" | "moon" | "auto" | "copy" | "check" | "sparkles" | "alert" | "bell" | "dots"
-  | "paperclip" | "trash" | "play";
+  | "paperclip" | "trash" | "play" | "camera" | "music" | "film";
 
 withDefaults(defineProps<{ name: IconName; size?: number }>(), { size: 18 });
 </script>
@@ -131,6 +131,19 @@ withDefaults(defineProps<{ name: IconName; size?: number }>(), { size: 18 });
     </template>
     <template v-else-if="name === 'play'">
       <polygon points="8 5 19 12 8 19 8 5" />
+    </template>
+    <template v-else-if="name === 'film'">
+      <rect x="2" y="4" width="20" height="16" rx="2" />
+      <path d="M7 4v16M17 4v16M2 9h5M2 15h5M17 9h5M17 15h5" />
+    </template>
+    <template v-else-if="name === 'music'">
+      <path d="M9 18V5l12-2v13" />
+      <circle cx="6" cy="18" r="3" />
+      <circle cx="18" cy="16" r="3" />
+    </template>
+    <template v-else-if="name === 'camera'">
+      <rect x="2.5" y="6.5" width="13" height="11" rx="2.5" />
+      <path d="m15.5 10.5 5-3v9l-5-3" />
     </template>
   </svg>
 </template>

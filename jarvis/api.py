@@ -3,24 +3,32 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import binascii
 import contextlib
+import dataclasses
 import hmac
 import json
 import logging
 import os
 import re
+import secrets
 import shutil
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import PlainTextResponse, RedirectResponse, Response
+from fastapi.responses import FileResponse, PlainTextResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from . import (
-    callwatch, mail as mail_mod, memory as memory_mod, music, overrides, pc, pricing, registry,
+    android as android_mod, lan as lan_mod, callwatch, cameras as cameras_mod, camvoice as camvoice_mod, hichip, intercom as intercom_mod,
+    music_app, music_tv, mail as mail_mod, memory as memory_mod, music,
+    overrides, pc, people as people_mod, pricing, recorder as recorder_mod, registry, sentry as sentry_mod,
+    vision as vision_mod, watching as watching_mod,
     rules as rules_mod, screen as screen_mod, search as vault_search, tv, weather, workstation,
 )
 from .access import ROLES, Access, AccessError
@@ -94,6 +102,7 @@ tunes = music.Music(
     station=music.Station(settings.hass_url, settings.hass_token, settings.station_entity),
     default=settings.music_source or ("yandex" if settings.yandex_music_token else "youtube"),
     level_file=settings.db.parent / "music_volume.json")
+library = music_app.Library(tunes)      # музыка в приложении: что играет, кнопки, волна, плейлисты, поиск
 computer = pc.PC(player=tunes.player) if settings.pc_control else None
 ws_mgr = (
     workstation.Workstation(
@@ -103,7 +112,15 @@ ws_mgr = (
     )
     if settings.pc_control else None
 )
-television = tv.TV(settings.hass_url, settings.hass_token, settings.tv_entity) if settings.hass_url and settings.hass_token else None
+television = (tv.TV(settings.hass_url, settings.hass_token, settings.tv_entity, adb=settings.tv_adb,
+                    playlist=settings.tv_playlist)
+              if settings.hass_url and settings.hass_token else None)
+music_streams = music_tv.Streams()        # ключи на потоки треков для телевизора и устройств
+if television is not None and television.adb is not None:
+    tunes.player.tv_out = music_tv.TvOut(television.adb, streams=music_streams)   # музыка и на ТВ (через VLC)
+if tunes.station is not None:
+    tunes.player.sinks["station"] = music_tv.StationOut(tunes.station)          # и на Яндекс Станции
+tunes.restore()     # что играло до перезапуска ядра — та же очередь и секунда, на паузе
 mailbox = mail_mod.Mail(settings.imap_host, settings.imap_user, settings.imap_password, settings.imap_port)
 sky = weather.Weather(settings.weather_place)  # пустой город — погоды нет
 scenarios = Scenarios(settings.vault, store, home=home, computer=computer, scheduler=scheduler, brain=brain,
@@ -113,17 +130,136 @@ scenarios.journal = brain.journal_note
 brain.scenes, brain.computer, brain.tunes, brain.sky, brain.tv, brain.workstation = (
     scenarios, computer, tunes, sky, television, ws_mgr,
 )
+droid = android_mod.Android(settings.android)  # планшет и телефон по ADB; пусто — инструментов нет
+brain.android = droid
+cams = cameras_mod.Cameras(settings.db.parent / "cameras.json", pc=cameras_mod.PcCamera(), events=bus.publish,
+                          ip=cameras_mod.parse_ip_cameras(settings.cameras))
+brain.cameras = cams
+recorder = recorder_mod.Recorder(settings.db.parent / "recordings", cap_bytes=int(settings.record_gb * 1024**3),
+                                 probe=cameras_mod.probe, notify=bus.publish)
+brain.recorder = recorder
+
+
+def record_plan() -> dict[str, tuple[str, str, str]]:
+    """Что писать: у HiChip пишем облегчённый поток /12, кадр события — из основного /11."""
+    out = {}
+    for c in cams.ip.values():
+        if c.path in ("/11", "/12"):
+            out[c.id] = (c.name, dataclasses.replace(c, path="/12").url, dataclasses.replace(c, path="/11").url)
+        else:
+            out[c.id] = (c.name, c.url, c.url)
+    for sid, feed in cams.feeds.items():
+        if sid.startswith("ip-"):                     # из .env — адрес как есть
+            out[sid] = (cams.sources[sid].name, feed.url, feed.url)
+    return out
+
+
+def frames_plan() -> dict[str, tuple[str, object]]:
+    """Камеры ПК и устройств, которые владелец включил на запись: кадры — тот же поток, что для просмотра."""
+    return {sid: (name, (lambda sid=sid: cams.follow(sid))) for sid, name in cams.record_names().items()}
+
+
+def replan_frames() -> None:
+    with contextlib.suppress(RuntimeError):
+        recorder.configure_frames(frames_plan())
+
+
+cams.on_register = recorder.kick       # устройство вернулось — запись продолжается сразу
+
+
+async def ask_vision(prompt: str, images: list[tuple[str, bytes]]) -> str:
+    """Дешёвая модель смотрит кадры событий (утренняя сводка); расход — в общий учёт."""
+    import anthropic
+    content: list[dict] = []
+    for label, jpg in images:
+        content += [{"type": "text", "text": label},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
+                                                 "data": base64.b64encode(jpg).decode()}}]
+    content.append({"type": "text", "text": prompt})
+    resp = await anthropic.AsyncAnthropic(timeout=60, max_retries=1).messages.create(
+        model=settings.router_model, max_tokens=500, messages=[{"role": "user", "content": content}])
+    used = pricing.add({}, getattr(resp, "usage", None))
+    store.log("owner", "camera", "summary", "", {"cost_usd": pricing.cost(settings.router_model, used)})
+    return "".join(b.text for b in resp.content if getattr(b, "type", "") == "text")
+
+
+camera_summary = recorder_mod.Summary(recorder, ask_vision, lambda text: notifier.send(text, title="Камеры"),
+                                      at_fn=lambda: settings.camera_summary_at)
+scheduler.hooks += [recorder.tick, camera_summary.tick]
+camvoice = camvoice_mod.CameraVoice(cams, recorder, bus.publish)   # камеры голосом: роутер, агент, кнопки
+
+
+async def _wake_tv_app() -> bool:
+    """Открыть Jarvis на телевизоре (по ADB), чтобы показать там камеру или записи. True — пришлось запускать."""
+    adb = television.adb if television is not None else None
+    if adb is None:
+        return False
+    top = await adb.top_package()
+    if top == "com.argokz.jarvis":
+        return False
+    await adb.shell("am", "start", "-n", "com.argokz.jarvis/.MainActivity")
+    return True
+
+
+camvoice.wake_tv = _wake_tv_app
+
+
+async def ask_content(content: list[dict]) -> str:
+    """Узнавание по фото: дешёвая модель, расход — в общий учёт."""
+    import anthropic
+    resp = await anthropic.AsyncAnthropic(timeout=60, max_retries=1).messages.create(
+        model=settings.router_model, max_tokens=300, messages=[{"role": "user", "content": content}])
+    used = pricing.add({}, getattr(resp, "usage", None))
+    store.log("owner", "camera", "identify", "", {"cost_usd": pricing.cost(settings.router_model, used)})
+    return "".join(b.text for b in resp.content if getattr(b, "type", "") == "text")
+
+
+people = people_mod.People(settings.db.parent / "people")
+sentry = sentry_mod.Sentry(vision_mod.Vision(settings.db.parent / "models"), people, recorder, cams, ask_content,
+                           lambda text: notifier.send(text, title="Камеры"), bus.publish,
+                           settings.db.parent / "sentry.json")
+recorder.on_event = sentry.on_event   # событие с кадром → кто там (детектор, узнавание, уведомление)
+recorder.on_scan = sentry.scan         # пока событие идёт — ещё кадры, чтобы поймать человека целиком
+recorder.send_photos = notifier.send_photos
+recorder.sentry = sentry
+
+
+async def ask_text(prompt: str) -> str:
+    """Подбор фильмов и сериалов: дешёвая модель, расход — в общий учёт."""
+    import anthropic
+    resp = await anthropic.AsyncAnthropic(timeout=90, max_retries=1).messages.create(
+        model=settings.router_model, max_tokens=1500, messages=[{"role": "user", "content": prompt}])
+    used = pricing.add({}, getattr(resp, "usage", None))
+    store.log("owner", "watch", "recommend", "", {"cost_usd": pricing.cost(settings.router_model, used)})
+    return "".join(b.text for b in resp.content if getattr(b, "type", "") == "text")
+
+
+cinema = watching_mod.Watching(store, settings.vault, television, ask_text,
+                              lambda text: notifier.send(text, title="Кино"), bus.publish,
+                              data=settings.db.parent / "watch_recs.json")
+if television is not None:
+    television.notify = lambda text: notifier.send(text, title="Телевизор")
+scheduler.hooks.append(cinema.tick)     # раз в полминуты: что идёт на телевизоре
+intercom = intercom_mod.Intercom()       # разговор между своими устройствами (звук только пересылается)
+# музыка и на самих устройствах с открытым приложением (они же — участники «Разговора»)
+tunes.player.devices = lambda: {p.id: p.name for p in intercom.peers.values()}
+tunes.player.device_sink = lambda dev, name: music_tv.DeviceOut(dev, name, bus.publish, music_streams)
+recorder.camvoice = camvoice
 router = VoiceRouter(settings, brain, store, notifier, home=home, computer=computer, scheduler=scheduler,
                      scenes=scenarios, tunes=tunes, sky=sky, tv=television, workstation=ws_mgr, mailbox=mailbox)
 voice = VoiceService(router, speech, scheduler, WakeWords(settings.wake_list), scenarios,
                      player=tunes.player if tunes.sources else None, computer=computer,
                      duck=settings.media_duck, quiet_hours=settings.quiet_hours, mode=settings.mode)
+brain.watch = cinema
+router.watch = cinema             # «продолжи сериал», «где остановились»
+router.camera = camvoice          # «влево», «покажи камеру» — быстрым путём, без агента
 router.announce = voice.announce  # результат долгой задачи — вслух, когда готов
 scenarios.announce = voice.announce
 scheduler.sinks.append(voice.on_alert)
 scheduler.has_voice = lambda: bool(voice.sessions)
 scheduler.hooks.append(scenarios.tick)
 panel = Panel(settings.hass_url, settings.hass_token)
+panel.state_hooks.append(sentry.on_state)   # датчик присутствия → кадр с привязанных камер
 panel.changed = home.invalidate  # открыли ассистенту, переименовали, дали имя для голоса — голос видит это сразу
 brain.panel, brain.announce = panel, voice.announce
 home_rules = rules_mod.HomeRules(
@@ -175,6 +311,8 @@ store.listeners.append(lambda e: bus.publish(journal_event(e)))
 async def lifespan(app: FastAPI):
     task = None
     clock = asyncio.create_task(scheduler.run())
+    recorder.configure(record_plan())   # запись камер — с запуском ядра
+    recorder.configure_frames(frames_plan())
     if settings.telegram_token:
         from .telegram_bot import build
 
@@ -208,6 +346,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="Jarvis core", lifespan=lifespan)
+app.add_middleware(lan_mod.OnlyHome)     # ядро слушает и домашнюю сеть, но отвечает только своим сетям
 app.add_middleware(CORSMiddleware, allow_origins=list(settings.cors_origins), allow_methods=["*"],
                    allow_headers=["Authorization", "Content-Type", "X-Jarvis-Token"])
 if WEB_DIST.is_dir():  # веб-клиент: тот же, что в Tauri; удобно открыть с телефона по HTTPS Tailscale
@@ -966,7 +1105,8 @@ async def _panel(call):
 @app.get("/me")
 async def me(who: dict = Depends(auth_any)):
     """Кто подключился: приложение по роли решает, какой интерфейс показать."""
-    return {"role": who["role"], "user": who["name"], "name": settings.assistant_name}
+    # адрес ядра в домашней сети: дома приложение ходит напрямую, а не через ретранслятор Tailscale
+    return {"role": who["role"], "user": who["name"], "name": settings.assistant_name, "lan": lan_mod.lan_url()}
 
 
 @app.get("/home")
@@ -1123,6 +1263,12 @@ async def home_app(entity_id: str, body: RemoteAppIn, who: dict = Depends(househ
     """Запустить приложение или видео YouTube на телевизоре Android TV."""
     store.log(who["key"], "app", "tool", "home_tv_app",
               {"entity_id": entity_id, "app": body.app[:200], "by": who["name"]})
+    if television is not None and television.adb is not None and tv.resolve_app(body.app):
+        try:   # через ADB — приложением, а не ссылкой в браузере (Android TV Remote на Xiaomi пакет не открывает)
+            title, activity = await television.launch_app(body.app, entity_id)
+        except tv.TVError as e:
+            raise HTTPException(502 if "ADB" in str(e) or "связи" in str(e) else 400, str(e)) from e
+        return {"ok": True, "title": title, "activity": activity}
     return await _panel(panel.remote_app(entity_id, body.app))
 
 
@@ -1214,6 +1360,15 @@ async def settings_put(body: SettingsIn, user: str = Depends(auth)):
         object.__setattr__(settings, "local_llm_url", overrides.take_live("JARVIS_LOCAL_LLM_URL").strip().rstrip("/"))
     if "JARVIS_LOCAL_LLM_MODEL" in changed:
         object.__setattr__(settings, "local_llm_model", overrides.take_live("JARVIS_LOCAL_LLM_MODEL").strip() or "qwen2.5:7b")
+    # телевизор: адрес ADB и плейлист каналов — сразу, без перезапуска
+    if "JARVIS_TV_ADB" in changed:
+        object.__setattr__(settings, "tv_adb", overrides.take_live("JARVIS_TV_ADB").strip())
+        if television is not None:
+            television.adb = tv.Adb(settings.tv_adb) if settings.tv_adb else None
+    if "JARVIS_TV_PLAYLIST" in changed:
+        object.__setattr__(settings, "tv_playlist", overrides.take_live("JARVIS_TV_PLAYLIST").strip())
+        if television is not None:
+            television.playlist = tv.Playlist(settings.tv_playlist) if settings.tv_playlist else None
     return {**overrides.describe(), "changed": changed}
 
 
@@ -1297,6 +1452,57 @@ async def access_redeem(body: RedeemIn):
             raise HTTPException(403, str(e)) from e
     store.log(f"{made['role']}:{made['id']}", "app", "tool", "access_redeem", {"name": made["name"], "role": made["role"]})
     return made
+
+
+class PairStartIn(BaseModel):
+    name: str = ""
+
+
+class PairPollIn(BaseModel):
+    secret: str
+
+
+class PairApproveIn(BaseModel):
+    code: str
+    name: str = ""
+    role: str = "owner"
+
+
+@app.post("/access/pair/start")
+async def access_pair_start(body: PairStartIn):
+    """Телевизор без камеры и клавиатуры: показывает QR, владелец сканирует его телефоном и подтверждает."""
+    if not settings.api_token:
+        raise HTTPException(503, "JARVIS_API_TOKEN не задан — HTTP API выключен")
+    try:
+        return access.pair_start(body.name)
+    except AccessError as e:
+        raise HTTPException(429, str(e)) from e
+
+
+@app.post("/access/pair/poll")
+async def access_pair_poll(body: PairPollIn):
+    made = access.pair_poll(body.secret)
+    if made["state"] == "approved":
+        store.log(f"{made['role']}:{made['id']}", "app", "tool", "access_pair", {"name": made["name"], "role": made["role"]})
+    return made
+
+
+@app.get("/access/pair/{code}")
+async def access_pair_info(code: str, user: str = Depends(auth)):
+    try:
+        return access.pair_info(code)
+    except AccessError as e:
+        raise HTTPException(404, str(e)) from e
+
+
+@app.post("/access/pair/approve")
+async def access_pair_approve(body: PairApproveIn, user: str = Depends(auth)):
+    try:
+        made = access.pair_approve(body.code, body.name, body.role)
+    except AccessError as e:
+        raise HTTPException(400, str(e)) from e
+    store.log(user, "app", "tool", "access_pair_approve", {"name": made["name"], "role": made["role"]})
+    return {"ok": True, **made}
 
 
 _help_at = 0.0
@@ -1501,6 +1707,8 @@ async def events_ws(ws: WebSocket):
     try:
         hello = ({"type": "hello", "pending": confirms.pending(), "runs": runner.active()} if role == "owner"
                  else {"type": "hello", "pending": []})
+        if role == "owner" and (shown := camvoice.recent_show()):
+            hello["show"] = shown           # «покажи камеру» пришла, пока приложение ещё подключалось
         await ws.send_text(json.dumps(hello, ensure_ascii=False))
 
         def visible(event: dict) -> bool:
@@ -1540,6 +1748,712 @@ async def events_ws(ws: WebSocket):
         live.get(who["id"], set()).discard(ws)
 
 
+# --- камеры: смотреть вебкамеру ПК и камеры телефона/планшета (только владелец) ----------------------
+class CameraPcIn(BaseModel):
+    allow: bool
+
+
+class CameraTicketIn(BaseModel):
+    source: str
+
+
+@app.get("/cameras")
+async def cameras_list(user: str = Depends(auth)):
+    return cams.listing()
+
+
+@app.post("/cameras/pc")
+async def cameras_pc(body: CameraPcIn, user: str = Depends(auth)):
+    """Разрешить или запретить смотреть вебкамеру этого ПК; выключение сразу обрывает просмотр."""
+    cams.allow_pc(body.allow)
+    store.log(user, "app", "tool", "camera_pc", {"allow": body.allow})
+    return cams.listing()
+
+
+class IpCameraIn(BaseModel):
+    id: str = ""
+    name: str = ""
+    host: str = ""
+    port: int = 554
+    path: str = "/11"
+    user: str = ""
+    password: str = ""        # пусто при правке — оставить прежний
+
+
+@app.post("/cameras/ip/test")
+async def cameras_ip_test(body: IpCameraIn, user: str = Depends(auth)):
+    """Проверить камеру до сохранения: один кадр превью или понятная причина, почему нет."""
+    try:
+        frame = await cameras_mod.probe(cams.test_url(body.model_dump()))
+    except cameras_mod.CameraError as e:
+        raise HTTPException(400, str(e)) from e
+    return {"ok": True, "preview": "data:image/jpeg;base64," + base64.b64encode(frame).decode()}
+
+
+@app.post("/cameras/ip")
+async def cameras_ip_save(body: IpCameraIn, user: str = Depends(auth)):
+    """Добавить или поправить IP-камеру; действует сразу. Пароль хранится в ядре и наружу не отдаётся."""
+    try:
+        cam = cams.save_ip(body.model_dump())
+    except cameras_mod.CameraError as e:
+        raise HTTPException(400, str(e)) from e
+    store.log(user, "app", "tool", "camera_ip_save", {"name": cam.name, "host": cam.host})
+    recorder.configure(record_plan())
+    bus.publish({"type": "camera", "source": cam.id, "name": cam.name, "watching": []})
+    return cams.listing()
+
+
+@app.delete("/cameras/ip/{cam_id}")
+async def cameras_ip_remove(cam_id: str, user: str = Depends(auth)):
+    if not cams.remove_ip(cam_id):
+        raise HTTPException(404, "нет такой камеры")
+    store.log(user, "app", "tool", "camera_ip_remove", {"id": cam_id})
+    recorder.configure(record_plan())
+    bus.publish({"type": "camera", "source": cam_id, "name": "", "watching": []})
+    return cams.listing()
+
+
+# --- записи камер и управление камерой ----------------------------------------------------------------
+MEDIA_TTL = 900.0
+media_tokens: dict[str, float] = {}
+
+
+def media_ok(t: str) -> bool:
+    now = time.monotonic()
+    for k in [k for k, v in media_tokens.items() if v < now]:
+        del media_tokens[k]
+    return bool(t) and t in media_tokens
+
+
+@app.post("/recordings/token")
+async def recordings_token(user: str = Depends(auth)):
+    """Ключ на 15 минут для <video>/<img> записей: заголовок Authorization они не умеют, а токен в адресе — в журнал."""
+    t = secrets.token_urlsafe(18)
+    media_tokens[t] = time.monotonic() + MEDIA_TTL
+    return {"token": t, "ttl": MEDIA_TTL}
+
+
+@app.get("/recordings")
+async def recordings_list(camera: str = "", day: str = "", user: str = Depends(auth)):
+    """Записи и события за сутки (day — ГГГГ-ММ-ДД, пусто — сегодня)."""
+    try:
+        since, until = recorder_mod.day_bounds(day or time.strftime("%Y-%m-%d"))
+    except ValueError as e:
+        raise HTTPException(400, "день — ГГГГ-ММ-ДД") from e
+    cams_list = recorder.status()
+    cid = camera or (cams_list[0]["id"] if cams_list else "")
+    return {"cameras": cams_list, "camera": cid, "segments": recorder.segments(cid, since, until),
+            "events": [e.public() for e in recorder.events(cid, since, until)], "summary": camera_summary.last}
+
+
+@app.get("/recordings/media/{camera}/{name}")
+async def recordings_media(camera: str, name: str, t: str = ""):
+    if not media_ok(t):
+        raise HTTPException(403, "ссылка на запись устарела — откройте записи заново")
+    p = await recorder.playable(camera, name)     # обычный MP4 с оглавлением в начале — играет сразу
+    if not p:
+        raise HTTPException(404, "нет такой записи")
+    return FileResponse(p, media_type="video/mp4", headers={"Cache-Control": "no-store"})
+
+
+@app.get("/recordings/strangers")
+async def recordings_strangers(days: float = 7, user: str = Depends(auth)):
+    """Кадры незнакомых людей (хранятся отдельно от записей, не удаляются вместе с ними)."""
+    return {"items": sentry.strangers(time.time() - days * 86400)[:200]}
+
+
+@app.get("/recordings/stranger/{name}")
+async def recordings_stranger(name: str, t: str = ""):
+    if not media_ok(t):
+        raise HTTPException(403, "ссылка устарела")
+    p = sentry.stranger_file(name)
+    if not p:
+        raise HTTPException(404, "нет такого снимка")
+    return FileResponse(p, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=86400"})
+
+
+class RecSendIn(BaseModel):
+    ids: list[str]
+
+
+@app.post("/recordings/send")
+async def recordings_send(body: RecSendIn, user: str = Depends(auth)):
+    """Кадры событий — в Telegram владельцу."""
+    photos = []
+    for eid in body.ids[:10]:
+        p = recorder.thumb(eid)
+        if p:
+            r, e = recorder.find_event(eid)
+            photos.append((p.read_bytes(), f"{r.name} · {time.strftime('%d.%m %H:%M:%S', time.localtime(e.start))}"
+                           + (f" · {', '.join(e.who or e.labels)}" if (e.who or e.labels) else "")))
+    if not photos:
+        raise HTTPException(404, "у этих событий нет кадров")
+    if not notifier.telegram:
+        raise HTTPException(400, "Telegram не подключён")
+    return {"sent": await notifier.send_photos(photos)}
+
+
+@app.get("/recordings/thumb/{event}")
+async def recordings_thumb(event: str, t: str = ""):
+    if not media_ok(t):
+        raise HTTPException(403, "ссылка устарела")
+    p = recorder.thumb(event)
+    if not p:
+        raise HTTPException(404, "у события нет кадра")
+    return FileResponse(p, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=86400"})
+
+
+@app.post("/recordings/summary")
+async def recordings_summary(user: str = Depends(auth)):
+    """Сводка по камерам за сутки прямо сейчас (утром она приходит сама)."""
+    return {"text": await camera_summary.build()}
+
+
+class CameraControlIn(BaseModel):
+    key: str
+    value: str | int | bool | None = None
+
+
+def camera_control_of(cam_id: str) -> hichip.HiChip:
+    cam = cams.ip.get(cam_id)
+    if not cam:
+        raise HTTPException(404, "управлять можно камерами, добавленными в приложении")
+    return hichip.HiChip(cam.host, cam.user, cam.password)
+
+
+@app.get("/cameras/ip/{cam_id}/control")
+async def camera_control_get(cam_id: str, user: str = Depends(auth)):
+    try:
+        return await camera_control_of(cam_id).state()
+    except hichip.CameraControlError as e:
+        raise HTTPException(400, str(e)) from e
+
+
+@app.post("/cameras/ip/{cam_id}/control")
+async def camera_control_set(cam_id: str, body: CameraControlIn, user: str = Depends(auth)):
+    if body.key.startswith(("move", "preset_goto")):
+        recorder.mute(cam_id, 30 if body.key == "move_hold" else 8)   # поворот — не «движение» для детектора
+    try:
+        res = await camera_control_of(cam_id).set(body.key, body.value)
+    except hichip.CameraControlError as e:
+        raise HTTPException(400, str(e)) from e
+    if body.key == "move" and body.value == "stop":
+        recorder.mute(cam_id, 5)
+    if body.key not in ("move", "move_hold"):           # каждый шаг кнопки в журнал не пишем
+        store.log(user, "app", "tool", "camera_control", {"camera": cam_id, "key": body.key, "value": body.value})
+    return res
+
+
+class CameraDoIn(BaseModel):
+    action: str
+    camera: str = ""
+    device: str = ""
+    number: int | None = None
+
+
+@app.post("/cameras/do")
+async def cameras_do(body: CameraDoIn, user: str = Depends(auth)):
+    """То же, что голосом: повернуть, снимок, микрофон, подсветка, показать на экране."""
+    try:
+        text = await camvoice.call(body.model_dump(), "app")
+    except (cameras_mod.CameraError, hichip.CameraControlError) as e:
+        raise HTTPException(400, str(e)) from e
+    return {"text": text}
+
+
+class CameraRecordIn(BaseModel):
+    source: str
+    on: bool
+
+
+@app.post("/cameras/record")
+async def cameras_record(body: CameraRecordIn, user: str = Depends(auth)):
+    """Записывать вебкамеру ПК или камеру устройства (хранится сутки). На устройстве при этом видна плашка."""
+    try:
+        cams.set_record(body.source, body.on)
+    except cameras_mod.CameraError as e:
+        raise HTTPException(400, str(e)) from e
+    replan_frames()
+    store.log(user, "app", "tool", "camera_record", {"source": body.source, "on": body.on})
+    return cams.listing()
+
+
+# --- кого узнавать на камерах и когда звать -----------------------------------------------------------
+class PersonIn(BaseModel):
+    name: str
+    kind: str = "person"
+    notify: bool = True
+
+
+class PersonPatch(BaseModel):
+    name: str | None = None
+    notify: bool | None = None
+
+
+class PhotoIn(BaseModel):
+    data: str          # data:image/jpeg;base64,…
+
+
+@app.get("/people")
+async def people_list(user: str = Depends(auth)):
+    return {"people": people.listing(), "sentry": sentry.settings()}
+
+
+@app.post("/people")
+async def people_add(body: PersonIn, user: str = Depends(auth)):
+    try:
+        people.add(body.name, body.kind, body.notify)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    store.log(user, "app", "tool", "people_add", {"kind": body.kind})
+    return {"people": people.listing()}
+
+
+@app.patch("/people/{pid}")
+async def people_patch(pid: str, body: PersonPatch, user: str = Depends(auth)):
+    if pid not in people.items:
+        raise HTTPException(404, "нет такого")
+    people.update(pid, **{k: v for k, v in body.model_dump().items() if v is not None})
+    return {"people": people.listing()}
+
+
+@app.delete("/people/{pid}")
+async def people_remove(pid: str, user: str = Depends(auth)):
+    if not people.remove(pid):
+        raise HTTPException(404, "нет такого")
+    store.log(user, "app", "tool", "people_remove", {})
+    return {"people": people.listing()}
+
+
+@app.post("/people/{pid}/photo")
+async def people_photo_add(pid: str, body: PhotoIn, user: str = Depends(auth)):
+    if pid not in people.items:
+        raise HTTPException(404, "нет такого")
+    try:
+        await asyncio.to_thread(people.add_photo, pid, people_mod.decode_image(body.data))
+    except (ValueError, binascii.Error) as e:
+        raise HTTPException(400, str(e)) from e
+    return {"people": people.listing()}
+
+
+@app.delete("/people/{pid}/photo/{name}")
+async def people_photo_remove(pid: str, name: str, user: str = Depends(auth)):
+    if pid not in people.items:
+        raise HTTPException(404, "нет такого")
+    people.remove_photo(pid, name)
+    return {"people": people.listing()}
+
+
+@app.get("/people/{pid}/photo/{name}")
+async def people_photo(pid: str, name: str, t: str = ""):
+    if not media_ok(t):
+        raise HTTPException(403, "ссылка устарела")
+    p = people.photo(pid, name)
+    if not p:
+        raise HTTPException(404, "нет такого фото")
+    return FileResponse(p, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=3600"})
+
+
+class SentryIn(BaseModel):
+    notify_unknown: bool | None = None
+    notify_animals: bool | None = None
+    presence: dict[str, list[str]] | None = None
+
+
+@app.post("/sentry")
+async def sentry_set(body: SentryIn, user: str = Depends(auth)):
+    return sentry.configure({k: v for k, v in body.model_dump().items() if v is not None})
+
+
+@app.get("/sentry/sensors")
+async def sentry_sensors(user: str = Depends(auth)):
+    """Датчики присутствия и движения из Home Assistant — привязать к камерам."""
+    if not (settings.hass_url and settings.hass_token):
+        return {"sensors": []}
+    try:
+        async with httpx.AsyncClient(timeout=8) as c:
+            r = await c.get(f"{settings.hass_url.rstrip('/')}/api/states",
+                            headers={"Authorization": f"Bearer {settings.hass_token}"})
+        states = r.json() if r.status_code == 200 else []
+    except (httpx.HTTPError, ValueError):
+        states = []
+    out = [{"id": s["entity_id"], "name": s.get("attributes", {}).get("friendly_name") or s["entity_id"],
+            "kind": s.get("attributes", {}).get("device_class"), "state": s.get("state")}
+           for s in states if s.get("entity_id", "").startswith("binary_sensor.")
+           and s.get("attributes", {}).get("device_class") in ("occupancy", "presence", "motion")]
+    return {"sensors": out}
+
+
+@app.get("/notify/poll")
+async def notify_poll(since: int = -1, wait: float = 50, user: str = Depends(auth)):
+    """Долгий опрос для системных уведомлений приложения на Android: новые после since или ждать до wait секунд."""
+    items = await notifier.app.wait(since, max(0.0, min(wait, 55.0)))
+    return {"items": items, "last": notifier.app.last}
+
+
+@app.post("/notify/test")
+async def notify_test(user: str = Depends(auth)):
+    """Проверка системных уведомлений приложения: только в приложение, Telegram не трогаем."""
+    return notifier.app.add("Jarvis", "Проверка: уведомления на этом устройстве работают 👍", 3, "info")
+
+
+# --- музыка в приложении (играет компьютер) -------------------------------------------------------------
+class MusicPlayIn(BaseModel):
+    query: str = ""
+    kind: str = ""            # track | album | artist | playlist — найденное в поиске
+    id: str = ""
+    uid: str = ""
+    title: str = ""
+    start: int = 0            # с какого трека списка начать
+
+
+class MusicQueueIn(BaseModel):
+    action: str               # jump | next | add | remove | shuffle | repeat
+    index: int | None = None  # номер в очереди: jump, remove
+    ref: str = ""             # трек: next (играть следующим), add (в конец)
+    mode: str = ""            # repeat: off | all | one
+
+
+class MusicControlIn(BaseModel):
+    action: str
+    seconds: float | None = None
+
+
+class MusicVolumeIn(BaseModel):
+    level: int | None = None
+    muted: bool | None = None
+
+
+class MusicLikeIn(BaseModel):
+    ref: str
+    on: bool = True
+
+
+class WaveIn(BaseModel):
+    diversity: str = "default"
+    mood: str = "all"
+    language: str = "any"
+
+
+async def music_call(fn):
+    try:
+        return await fn()
+    except music.MusicError as e:
+        raise HTTPException(400, str(e)) from e
+    except Exception as e:                 # библиотека Яндекса неофициальная: сеть, токен, перемены у Яндекса
+        log.warning("музыка в приложении: %r", e)
+        raise HTTPException(502, f"Яндекс Музыка не ответила: {str(e)[:120] or type(e).__name__}") from e
+
+
+@app.get("/music/state")
+async def music_state(user: str = Depends(auth)):
+    return library.state()
+
+
+@app.post("/music/play")
+async def music_play(body: MusicPlayIn, user: str = Depends(auth)):
+    if body.kind:
+        text = await music_call(lambda: library.play_item(body.kind, body.id, body.uid, body.title, body.start))
+    else:
+        text = await music_call(lambda: library.play_query(body.query, body.title))
+    store.log(user, "app", "tool", "music_play", {"query": body.title or body.query or body.kind})
+    return {"text": text, **library.state()}
+
+
+@app.post("/music/control")
+async def music_control(body: MusicControlIn, user: str = Depends(auth)):
+    try:
+        text = library.control(body.action, body.seconds)
+    except music.MusicError as e:
+        raise HTTPException(400, str(e)) from e
+    return {"text": text, **library.state()}
+
+
+@app.post("/music/volume")
+async def music_volume(body: MusicVolumeIn, user: str = Depends(auth)):
+    library.volume(body.level, body.muted)
+    return library.state()
+
+
+class MusicOutputIn(BaseModel):
+    output: str = ""                 # прежнее: pc | tv | both
+    outputs: list[str] | None = None  # где играть одновременно: pc, tv, station, dev:<id>
+
+
+@app.post("/music/output")
+async def music_output(body: MusicOutputIn, user: str = Depends(auth)):
+    """Где играет музыка: pc — компьютер, tv — телевизор, both — оба."""
+    try:
+        if body.outputs is not None:
+            tunes.player.set_outputs(body.outputs)
+        else:
+            tunes.player.set_output(body.output)
+    except music.MusicError as e:
+        raise HTTPException(400, str(e)) from e
+    return library.state()
+
+
+@app.get("/music/tv/{key}")
+async def music_tv_stream(key: str, request: Request):
+    """Поток трека для телевизора: ключ выдаёт проигрыватель, ссылка Яндекса наружу не уходит."""
+    url = music_streams.link(key)
+    if not url:
+        raise HTTPException(404, "ссылка на трек устарела")
+    headers = {"Range": request.headers["range"]} if "range" in request.headers else {}
+    client = httpx.AsyncClient(timeout=httpx.Timeout(30, read=60), follow_redirects=True)
+    upstream = await client.send(client.build_request("GET", url, headers=headers), stream=True)
+    keep = {k: v for k, v in upstream.headers.items()
+            if k.lower() in ("content-type", "content-length", "content-range", "accept-ranges")}
+
+    async def body():
+        try:
+            async for chunk in upstream.aiter_bytes(65536):
+                yield chunk
+        finally:
+            await upstream.aclose()
+            await client.aclose()
+
+    return StreamingResponse(body(), status_code=upstream.status_code, headers=keep,
+                             media_type=keep.get("content-type", "audio/mpeg"))
+
+
+@app.get("/music/playlists")
+async def music_playlists(user: str = Depends(auth)):
+    return await music_call(library.playlists)
+
+
+@app.get("/music/home")
+async def music_home(fresh: bool = False, user: str = Depends(auth)):
+    return await music_call(lambda: library.home(fresh))
+
+
+@app.get("/music/collection")
+async def music_collection(fresh: bool = False, user: str = Depends(auth)):
+    return await music_call(lambda: library.collection(fresh))
+
+
+@app.get("/music/open")
+async def music_open(kind: str, id: str = "", uid: str = "", user: str = Depends(auth)):
+    return await music_call(lambda: library.open(kind, id, uid))
+
+
+@app.get("/music/lyrics")
+async def music_lyrics(ref: str, user: str = Depends(auth)):
+    return await music_call(lambda: library.lyrics(ref))
+
+
+@app.post("/music/queue")
+async def music_queue(body: MusicQueueIn, user: str = Depends(auth)):
+    """Очередь как в приложении Яндекса: включить трек из очереди, «играть следующим», в конец, убрать,
+    перемешать, повтор."""
+    p = tunes.player
+
+    async def run() -> str:
+        if body.action == "jump" and body.index is not None:
+            return p.jump(body.index)
+        if body.action == "remove" and body.index is not None:
+            return p.remove(body.index)
+        if body.action in ("next", "add") and body.ref:
+            return await library.add(body.ref, body.action == "next")
+        if body.action == "shuffle":
+            return p.shuffle()
+        if body.action == "repeat":
+            return p.set_repeat(body.mode)
+        raise music.MusicError("не понял, что сделать с очередью")
+
+    text = await music_call(run)
+    return {"text": text, **library.state()}
+
+
+@app.get("/music/search")
+async def music_search(q: str, user: str = Depends(auth)):
+    if not q.strip():
+        return {"tracks": [], "albums": [], "artists": [], "playlists": []}
+    return await music_call(lambda: library.search(q.strip()[:100]))
+
+
+@app.post("/music/like")
+async def music_like(body: MusicLikeIn, user: str = Depends(auth)):
+    await music_call(lambda: library.like(body.ref, body.on))
+    return library.state()
+
+
+@app.post("/music/dislike")
+async def music_dislike(body: MusicLikeIn, user: str = Depends(auth)):
+    text = await music_call(lambda: library.dislike(body.ref))
+    return {"text": text, **library.state()}
+
+
+@app.post("/music/wave")
+async def music_wave(body: WaveIn, user: str = Depends(auth)):
+    text = await music_call(lambda: library.set_wave(body.diversity, body.mood, body.language))
+    return {"text": text, **library.state()}
+
+
+@app.get("/cameras/audio")
+async def cameras_audio(ticket: str):
+    """Звук IP-камеры в реальном времени (MP3) — отдельно от картинки: включают кнопкой «Звук»."""
+    try:
+        src, _who = cams.redeem(ticket)
+    except cameras_mod.CameraError as e:
+        raise HTTPException(403, str(e)) from e
+    url = getattr(src.feed, "url", "")
+    if src.kind != "ip" or not url:
+        raise HTTPException(404, "у этой камеры звука нет")
+    proc = await asyncio.create_subprocess_exec(
+        "ffmpeg", "-loglevel", "error", "-rtsp_transport", "tcp", "-timeout", "8000000", "-i", url, "-vn",
+        "-c:a", "libmp3lame", "-ar", "16000", "-ac", "1", "-b:a", "32k", "-f", "mp3", "-",
+        stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+
+    async def body():
+        try:
+            while chunk := await proc.stdout.read(4096):
+                yield chunk
+        finally:
+            if proc.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+
+    return StreamingResponse(body(), media_type="audio/mpeg", headers={"Cache-Control": "no-store"})
+
+
+@app.get("/recordings/snapshots")
+async def recordings_snapshots(camera: str = "", user: str = Depends(auth)):
+    d = recorder.root / camera / "snapshots" if re.fullmatch(r"[A-Za-z0-9_-]{1,40}", camera or "") else None
+    files = sorted((p.name for p in d.glob("*.jpg")), reverse=True)[:60] if d and d.is_dir() else []
+    return {"files": files}
+
+
+@app.get("/recordings/snapshot/{camera}/{name}")
+async def recordings_snapshot(camera: str, name: str, t: str = ""):
+    if not media_ok(t):
+        raise HTTPException(403, "ссылка устарела")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", camera) or not re.fullmatch(r"\d{8}-\d{6}\.jpg", name):
+        raise HTTPException(404, "нет такого снимка")
+    p = recorder.root / camera / "snapshots" / name
+    if not p.is_file():
+        raise HTTPException(404, "нет такого снимка")
+    return FileResponse(p, media_type="image/jpeg", filename=f"{camera}-{name}")
+
+
+@app.post("/cameras/ticket")
+async def cameras_ticket(body: CameraTicketIn, who: dict = Depends(_owner_only)):
+    """Одноразовая ссылка на поток на минуту: <img> не умеет заголовок, а токен в адресе попал бы в журнал."""
+    try:
+        t = cams.ticket(body.source, who["name"])
+    except cameras_mod.CameraError as e:
+        raise HTTPException(404, str(e)) from e
+    store.log(who["key"], "app", "tool", "camera_watch", {"source": body.source})
+    return {"url": f"/cameras/stream?ticket={t}"}
+
+
+@app.get("/cameras/stream")
+async def cameras_stream(ticket: str):
+    try:
+        src, who = cams.redeem(ticket)
+    except cameras_mod.CameraError as e:
+        raise HTTPException(403, str(e)) from e
+
+    async def body():
+        async for frame in cams.watch(src, who):
+            yield cameras_mod.mjpeg_part(frame)
+
+    return StreamingResponse(body(), media_type=f"multipart/x-mixed-replace; boundary={cameras_mod.BOUNDARY}",
+                             headers={"Cache-Control": "no-store"})
+
+
+@app.post("/cameras/{source}/stop")
+async def cameras_stop(source: str, user: str = Depends(auth)):
+    """Остановить всех, кто смотрит эту камеру (кнопка на плашке «камеру смотрят»)."""
+    return {"ok": cams.stop_watching(source)}
+
+
+@app.websocket("/cameras/ws")
+async def cameras_ws(ws: WebSocket):
+    """Устройство-камера: {type: hello, id, name} → ядро шлёт {type: viewers, names}; пока names не пуст,
+    устройство шлёт JPEG-кадры двоичными сообщениями. {type: stop} — остановить всех зрителей."""
+    who = await ws_auth(ws)
+    if who is None:
+        return
+    if who["id"] > 0:
+        live.setdefault(who["id"], set()).add(ws)
+    src = None
+    try:
+        hello = json.loads(await asyncio.wait_for(ws.receive_text(), timeout=WS_AUTH_TIMEOUT))
+        if not isinstance(hello, dict) or hello.get("type") != "hello":
+            await ws.close(code=4400)
+            return
+
+        async def tell(names: list[str]) -> None:
+            await ws.send_text(json.dumps({"type": "viewers", "names": names}, ensure_ascii=False))
+
+        src = cams.register(str(hello.get("id", "")), str(hello.get("name", "")), tell)
+        bus.publish({"type": "camera", "source": src.id, "name": src.name, "watching": [], "online": True})
+        await tell(sorted(set(src.viewers.values())))
+        while True:
+            msg = await ws.receive()
+            if msg.get("type") == "websocket.disconnect":
+                break
+            frame = msg.get("bytes")
+            if frame:
+                if len(frame) <= cameras_mod.MAX_FRAME and frame.startswith(cameras_mod.SOI):
+                    src.push(frame)
+                continue
+            with contextlib.suppress(ValueError, TypeError):
+                if json.loads(msg.get("text") or "{}").get("type") == "stop":
+                    if src.id in cams.record:              # «Остановить» на устройстве — и запись тоже
+                        cams.set_record(src.id, False)
+                        replan_frames()
+                    cams.stop_watching(src.id)
+    except (WebSocketDisconnect, TimeoutError, ValueError, cameras_mod.CameraError, RuntimeError):
+        pass
+    finally:
+        if src is not None:
+            cams.unregister(src)
+            bus.publish({"type": "camera", "source": src.id, "name": src.name, "watching": [], "online": False})
+        live.get(who["id"], set()).discard(ws)
+
+
+@app.websocket("/intercom/ws")
+async def intercom_ws(ws: WebSocket):
+    """Переговорное: {hello, id, name} → {peers}; {call, to} / {hangup}; звук — двоичными PCM16 16 кГц."""
+    who = await ws_auth(ws)
+    if who is None:
+        return
+    if who["id"] > 0:
+        live.setdefault(who["id"], set()).add(ws)
+    peer = None
+    try:
+        hello = json.loads(await asyncio.wait_for(ws.receive_text(), timeout=WS_AUTH_TIMEOUT))
+        pid = re.sub(r"[^A-Za-z0-9_-]", "", str(hello.get("id", "")))[:40] if isinstance(hello, dict) else ""
+        if not pid or hello.get("type") != "hello":
+            await ws.close(code=4400)
+            return
+        peer = await intercom.join(pid, str(hello.get("name", "")), ws.send_text, ws.send_bytes)
+        while True:
+            msg = await ws.receive()
+            if msg.get("type") == "websocket.disconnect":
+                break
+            if msg.get("bytes"):
+                await intercom.audio(pid, msg["bytes"])
+                continue
+            with contextlib.suppress(ValueError, TypeError, AttributeError):
+                m = json.loads(msg.get("text") or "{}")
+                if m.get("type") == "call":
+                    if err := await intercom.call(pid, str(m.get("to", ""))):
+                        await ws.send_text(json.dumps({"type": "error", "text": err}, ensure_ascii=False))
+                    else:
+                        store.log(who["key"], "app", "tool", "intercom_call", {"to": str(m.get("to", ""))})
+                elif m.get("type") == "hangup":
+                    await intercom.hangup(pid)
+    except (WebSocketDisconnect, TimeoutError, ValueError, RuntimeError):
+        pass
+    finally:
+        if peer is not None:
+            await intercom.leave(peer)
+        live.get(who["id"], set()).discard(ws)
+
+
 @app.websocket("/voice/ws")
 async def voice_ws(ws: WebSocket):
     if await ws_auth(ws):  # голос — только владельцу
@@ -1570,3 +2484,87 @@ async def browser_ws(ws: WebSocket):
         pass
     finally:
         ws_mgr.bridge.detach(ws)
+
+
+# --- кино и сериалы на телевизоре: история, где остановились, продолжить, новинки, советы ----------------
+class WatchKeyIn(BaseModel):
+    key: str = ""
+    status: str = ""
+
+
+class WatchListIn(BaseModel):
+    title: str = ""
+    key: str = ""
+    ivi_id: int | None = None
+    on: bool = True
+
+
+class WatchWishIn(BaseModel):
+    wish: str = ""
+
+
+async def watch_call(fn):
+    try:
+        return await fn()
+    except (watching_mod.WatchError, tv.TVError) as e:
+        raise HTTPException(400, str(e)) from e
+
+
+@app.get("/watch/state")
+async def watch_state(user: str = Depends(auth)):
+    return cinema.state()
+
+
+@app.post("/watch/refresh")
+async def watch_refresh(user: str = Depends(auth)):
+    if cinema.enabled:
+        await watch_call(cinema.poll)
+    return cinema.state()
+
+
+@app.post("/watch/continue")
+async def watch_continue(body: WatchKeyIn, user: str = Depends(auth)):
+    show = cinema.show(body.key) if body.key else None
+    text = await watch_call(lambda: cinema.resume(show["title"] if show else ""))
+    store.log(user, "app", "tool", "watch_continue", {"query": show["title"] if show else ""})
+    return {"text": text}
+
+
+@app.post("/watch/open")
+async def watch_open(body: WatchListIn, user: str = Depends(auth)):
+    text = await watch_call(lambda: cinema.open_ivi(body.title, body.ivi_id))
+    return {"text": text}
+
+
+@app.post("/watch/status")
+async def watch_status(body: WatchKeyIn, user: str = Depends(auth)):
+    if body.status == "forget":
+        cinema.forget(body.key)
+    else:
+        try:
+            cinema.set_status(body.key, body.status)
+        except watching_mod.WatchError as e:
+            raise HTTPException(400, str(e)) from e
+    return cinema.state()
+
+
+@app.post("/watch/list")
+async def watch_list(body: WatchListIn, user: str = Depends(auth)):
+    if body.on:
+        item = None
+        if body.ivi_id:
+            item = next((i for i in cinema.recs.get("items", []) if i.get("ivi_id") == body.ivi_id), None)
+        await watch_call(lambda: cinema.remember(body.title, item))
+    else:
+        cinema.unremember(body.key)
+    return cinema.state()
+
+
+@app.get("/watch/new")
+async def watch_new(kind: str = "", user: str = Depends(auth)):
+    return {"items": await watch_call(lambda: cinema.novelties(kind))}
+
+
+@app.post("/watch/recommend")
+async def watch_recommend(body: WatchWishIn, user: str = Depends(auth)):
+    return await watch_call(lambda: cinema.recommend(body.wish[:200]))

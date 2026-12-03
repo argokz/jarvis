@@ -13,7 +13,10 @@ from datetime import datetime
 import anthropic
 import httpx
 
-from . import browser, mail, music, pc, pricing, printing, registry, scenarios, schedule, tv, weather, workstation
+from . import (
+    browser, cameras as cameras_mod, camvoice, watching, hichip, mail, music, pc, pricing, printing, registry, scenarios, schedule, tv,
+    weather, workstation,
+)
 from .agent import Brain
 from .config import Settings
 from .home import READ_ONLY, Home
@@ -78,7 +81,13 @@ MAIL_HINT = """
 Почту проверяй сам инструментом mail_check (только чтение, письма не помечаются прочитанными): action unread — новые непрочитанные, search — поиск по query. Отвечай кратко, без технических заголовков.
 """
 TV_HINT = """
-Телевизором управляй сам инструментом tv_control, без delegate и без Google Cast: включить и выключить (power_on, power_off), громкость и кнопки пульта (key: vol_up, vol_down, mute, play_pause, home, back, up, down, left, right, ok), открыть приложение (app: YouTube, Кинопоиск, VK Видео, Rutube, Иви, Okko, Wink, ТВ) или найти и включить видео YouTube на экране телевизора (youtube с query). Перед tv_control ничего не говори (кроме status): результат прозвучит сам.
+Телевизором управляй сам инструментом tv_control, без delegate и без Google Cast: включить и выключить (power_on, power_off), громкость и кнопки пульта (key: vol_up, vol_down, mute, play_pause, home, back, up, down, left, right, ok), открыть приложение (app: YouTube, Кинопоиск, Иви, Qino, Perfect Player, Lampa, VK Видео, Rutube, Okko, Wink), включить телеканал по номеру или названию (channel с number или name: «Первый канал»; «следующий канал» — key ch_up, «предыдущий» — ch_down) найти фильм или сериал в Иви или Кинопоиске и открыть его (search с query и app: «Иви» по умолчанию или «Кинопоиск»; «включи» после этого — key ok), перемотать фильм (key forward, rewind) или найти и включить видео YouTube на экране телевизора (youtube с query). Перед tv_control ничего не говори (кроме status): результат прозвучит сам.
+"""
+CAMERA_HINT = """
+Камерами видеонаблюдения управляй сам инструментом camera, без delegate: «покажи камеру/двор» — show, «влево/вправо/вверх/вниз» — left/right/up/down (по одному шагу на каждое слово; «ещё левее» — снова left), «покажи записи» — recordings, «включи/выключи звук камеры» — sound_on/sound_off, «микрофон камеры» — mic_on/mic_off, «сделай снимок» — snapshot, «ночная подсветка» — night_on/night_off/night_auto, «позиция 2» — preset с number. «На планшете/телефоне» — device. Перед camera ничего не говори: результат прозвучит сам. Что происходит на камере и что было ночью — delegate (агент смотрит кадры).
+"""
+WATCH_HINT = """
+Кино и сериалы на телевизоре — сам инструментом watch, без delegate: «продолжи сериал / последний сериал / продолжи «Название»» — continue (query — название, если назвали); «на какой серии остановились» — where; «что мы смотрели» — history; «что сейчас идёт» — now; «что нового вышло», «новинки фильмов/сериалов» — new (query: «фильмы» или «сериалы»); «посоветуй / что посмотреть» — recommend (query — пожелание); «запомни посмотреть …» — remember; «досмотрели …» — finished; «включи фильм «Название»» — open; «включи фильм с <актёр> / про <тема>» без названия — suggest (query — как сказали), прочитай варианты и жди ответа; ответ («второй», название) — open с точным названием из вариантов. Перед watch ничего не говори: результат прозвучит сам.
 """
 WORKSTATION_HINT = """
 Приложениями, вкладками браузера, службами и поиском в терминале на компьютере управляй сам: \
@@ -121,7 +130,8 @@ DELEGATE = {
     },
 }
 
-READY = schedule.SPOKEN | {"scenario_run", "music_play", "tv_control", "pc_browser_tabs", "pc_apps", "pc_services"}  # результат — фраза, которую остаётся произнести
+READY = schedule.SPOKEN | {"scenario_run", "music_play", "tv_control", "pc_browser_tabs", "pc_apps", "pc_services",
+                           "camera", "watch"}  # результат — фраза, которую остаётся произнести
 MAX_ROUNDS = 3  # запросов к модели на одну реплику: своё действие → при необходимости ответ по результату
 VOICE_SUFFIX = "\n\n(Голосовой запрос: ответь одной–тремя короткими фразами без разметки — ответ будет озвучен.)"
 HISTORY_TURNS = 12
@@ -149,6 +159,8 @@ class VoiceRouter:
         self.home = home            # None — дом только через агента (delegate)
         self.computer = computer    # None — громкость и плееры на ПК выключены
         self.ws = workstation       # None — расширенное управление приложениями/вкладками/службами выключено
+        self.camera = None          # задаёт ядро: camvoice.CameraVoice — камеры голосом
+        self.watch = None           # задаёт ядро: watching.Watching — что смотрим на ТВ
         self.scheduler = scheduler  # None — таймеров, напоминаний и будильников нет
         self.scenes = scenes        # None — сценариев нет
         self.tunes = tunes if tunes is not None and tunes.available else None  # None — музыки нет
@@ -201,6 +213,8 @@ class VoiceRouter:
             + (WEATHER_HINT if self.sky else "")
             + (MAIL_HINT if self.mail else "")
             + (TV_HINT if self.tv else "")
+            + (CAMERA_HINT if self.camera and self.camera.enabled else "")
+            + (WATCH_HINT if self.watch and self.watch.enabled else "")
             + (WORKSTATION_HINT if self.ws else "")
             + (SCENARIO_HINT.format(list=scenes) if scenes else "")
             + (PC_HINT.format(other="" if home_overview is None else PC_OTHER) if self.computer else "")
@@ -280,7 +294,9 @@ class VoiceRouter:
         own_tools = [*(schedule.TOOLS if self.scheduler else []), *([scenarios.RUN_TOOL] if scenes else []),
                      *([self.tunes.tool()] if self.tunes else []), *([weather.TOOL] if self.sky else []),
                      *([mail.TOOL] if self.mail else []),
-                     *([tv.TOOL] if self.tv else []), *pc_tools, *(workstation.TOOLS if self.ws else []), *home_tools]
+                     *([tv.TOOL] if self.tv else []), *([camvoice.TOOL] if self.camera and self.camera.enabled else []),
+                     *([watching.TOOL] if self.watch and self.watch.enabled else []),
+                     *pc_tools, *(workstation.TOOLS if self.ws else []), *home_tools]
         # Инструменты и подсказка меняются редко — отдельная точка кэша: её читает любой следующий ход,
         # даже когда история уже другая. Вторая точка (cache_control запроса) идёт по концу истории.
         mark = {"type": "ephemeral", **({"ttl": "1h"} if self.s.router_cache_ttl == "1h" else {})}
@@ -430,7 +446,7 @@ class VoiceRouter:
             return block.name in READ_ONLY
         if block.name in schedule.NAMES:
             return block.name not in schedule.SPOKEN
-        if block.name in ("scenario_run", "music_play"):
+        if block.name in ("scenario_run", "music_play", "camera", "watch"):
             return False
         if block.name == "tv_control":
             args = block.input if isinstance(block.input, dict) else {}
@@ -478,6 +494,18 @@ class VoiceRouter:
                 text, is_error = await self.tunes.play(args, channel), False
             except music.MusicError as e:
                 text, is_error = str(e), True
+        elif block.name == "watch":
+            if args.get("action") in ("continue", "open"):
+                self.brain.journal_note(f"кино: {args.get('action')} {args.get('query') or ''} ({channel})")
+            try:
+                text, is_error = await self.watch.call(args), False
+            except (watching.WatchError, tv.TVError) as e:
+                text, is_error = f"Кино: {e}", True
+        elif block.name == "camera":
+            try:
+                text, is_error = await self.camera.call(args, channel), False
+            except (cameras_mod.CameraError, hichip.CameraControlError) as e:
+                text, is_error = f"Камера: {e}", True
         elif block.name == "tv_control":
             if args.get("action") != "status":
                 self.brain.journal_note(f"телевизор: {args.get('action', '')} {args.get('app') or args.get('query') or args.get('key') or ''} ({channel})")

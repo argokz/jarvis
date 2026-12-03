@@ -338,7 +338,7 @@ function warm(e: Event) {
 .sheet {
   width: 100%; max-width: 520px; max-height: 88dvh;
   background: var(--surface); border: 1px solid var(--line); border-radius: 20px 20px 0 0;
-  padding: 14px 16px calc(18px + env(safe-area-inset-bottom));
+  padding: 14px 16px calc(18px + var(--safe-bottom));
   display: flex; flex-direction: column; gap: 14px;
   animation: rise var(--motion);
 }

@@ -2,6 +2,7 @@
 import { computed, ref } from "vue";
 import { desktop } from "../lib/desktop";
 import { parseBlocks } from "../lib/markdown";
+import CamShot from "./CamShot.vue";
 import Icon from "./Icon.vue";
 
 const props = defineProps<{ text: string }>();
@@ -65,6 +66,8 @@ function openUrl(url: string) {
           </template>
         </li>
       </component>
+
+      <CamShot v-else-if="b.kind === 'cam'" :id="b.id" :caption="b.caption" />
 
       <div v-else-if="b.kind === 'code'" class="codeblock">
         <div class="codehead">

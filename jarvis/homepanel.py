@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 from urllib.parse import urlsplit
@@ -161,6 +162,7 @@ class Panel:
         self._client = client or httpx.AsyncClient(timeout=TIMEOUT)
         self._connect = connect
         self.changed = lambda: None  # ядро подставит сброс кэша у home.Home: голос должен сразу увидеть новое
+        self.state_hooks: list = []  # fn(entity_id, new_state) — любое изменение (датчики присутствия для камер)
         # что показываем на вкладке: сущность → (запись реестра, устройство, комната, открыта ли ассистенту);
         # по нему событие об изменении состояния превращается в строку вкладки без нового опроса реестров
         self._index: dict[str, tuple[dict, dict, str, bool]] = {}
@@ -549,6 +551,9 @@ class Panel:
                                 pending = asyncio.create_task(reload_soon())
                             continue
                         data = event.get("data") or {}
+                        for hook in self.state_hooks:       # датчики присутствия и прочее — подписчикам
+                            with contextlib.suppress(Exception):
+                                hook(data.get("entity_id", ""), data.get("new_state"))
                         known, new = self._index.get(data.get("entity_id")), data.get("new_state")
                         if known is None:
                             continue  # то, чего на вкладке нет: сотни служебных датчиков

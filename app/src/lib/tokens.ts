@@ -61,6 +61,16 @@ export function applyTheme(
   for (const [name, value] of Object.entries(themeVars(resolved))) root.style.setProperty(name, value);
   root.style.setProperty("color-scheme", resolved);
   if (root.dataset) root.dataset.theme = resolved;
+  // цвет системной панели (статус-бар телефона, вкладка браузера) — под фон темы
+  if (typeof document !== "undefined") {
+    document.querySelector('meta[name="theme-color"]')?.setAttribute("content", (resolved === "light" ? tokens.light : tokens.color).bg);
+  }
+  // Android: светлые значки часов и батареи на тёмной теме, тёмные — на светлой (мост из MainActivity)
+  try {
+    (globalThis as { JarvisScreen?: { setDarkBars?: (dark: boolean) => void } }).JarvisScreen?.setDarkBars?.(resolved === "dark");
+  } catch {
+    /* старое приложение без моста */
+  }
   return resolved;
 }
 

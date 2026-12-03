@@ -15,7 +15,10 @@ export type Block =
   | { kind: "heading"; level: 1 | 2 | 3; inlines: Inline[] }
   | { kind: "code"; lang: string; code: string }
   | { kind: "list"; ordered: boolean; items: Inline[][] }
-  | { kind: "quote"; inlines: Inline[] };
+  | { kind: "quote"; inlines: Inline[] }
+  | { kind: "cam"; id: string; caption: string };   // [[cam:ID]] подпись — кадр события камеры
+
+const CAM_LINE = /^\s*(?:[-*•]\s+)?\[\[cam:([\w-]{3,40})\]\]\s*(.*)$/;
 
 const INLINE_RE = /`([^`\n]+)`|\*\*([^*\n]+)\*\*|(?<!\*)\*([^*\s][^*\n]*?)\*(?!\*)|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|(https?:\/\/[^\s<>()]+[^\s<>().,;:!?"'\]])/g;
 
@@ -49,6 +52,12 @@ export function parseBlocks(raw: string): Block[] {
       i++;
       continue;
     }
+    const cam = line.match(CAM_LINE);
+    if (cam) {
+      blocks.push({ kind: "cam", id: cam[1], caption: cam[2].trim() });
+      i++;
+      continue;
+    }
     const fence = line.match(/^```([a-zA-Z0-9_+-]*)\s*$/);
     if (fence) {
       const lang = fence[1] || "";
@@ -77,7 +86,7 @@ export function parseBlocks(raw: string): Block[] {
       blocks.push({ kind: "quote", inlines: parseInline(q.join("\n")) });
       continue;
     }
-    const ul = line.match(/^\s*[-*•]\s+(.+)$/);
+    const ul = CAM_LINE.test(line) ? null : line.match(/^\s*[-*•]\s+(.+)$/);
     const ol = line.match(/^\s*\d+[.)]\s+(.+)$/);
     if (ul || ol) {
       const ordered = !!ol;
@@ -97,6 +106,7 @@ export function parseBlocks(raw: string): Block[] {
       i < lines.length &&
       lines[i].trim() &&
       !/^```/.test(lines[i]) &&
+      !CAM_LINE.test(lines[i]) &&
       !/^#{1,3}\s+/.test(lines[i]) &&
       !/^>\s?/.test(lines[i]) &&
       !/^\s*[-*•]\s+/.test(lines[i]) &&

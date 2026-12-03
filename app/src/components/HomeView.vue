@@ -186,7 +186,7 @@ function submit() {
       <div class="actions">
         <div v-if="state.home" class="search-box">
           <Icon name="search" :size="15" />
-          <input v-model="query" placeholder="Поиск устройства…" aria-label="Поиск устройства" />
+          <input v-model="query" class="q" placeholder="Поиск устройства…" aria-label="Поиск устройства" />
           <button v-if="query" type="button" class="ghost clear-btn" aria-label="Очистить поиск" @click="query = ''">
             <Icon name="close" :size="14" />
           </button>
@@ -380,9 +380,15 @@ h3, h4 { margin: 0; }
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent);
   color: var(--text);
 }
-.search-box input {
-  border: 0; background: transparent; padding: 6px 2px; width: 155px; font-size: 13.5px;
+/* .q — чтобы перебить общий стиль полей (у того такой же вес селектора, и рамка поля вылезала внутри поиска) */
+.search-box input.q {
+  border: 0 !important; background: transparent !important; padding: 6px 2px; width: 155px; font-size: 13.5px;
   box-shadow: none !important;
+}
+@media (max-width: 520px) {
+  /* телефон: поиск — во всю строку, кнопки — под ним одной лентой */
+  .actions .search-box { flex: 1 1 100%; }
+  .actions .search-box input.q { width: auto; flex: 1; min-width: 0; }
 }
 .clear-btn { padding: 4px; min-width: 26px; min-height: 26px; border-radius: 50%; color: var(--muted); }
 
@@ -426,7 +432,9 @@ h3, h4 { margin: 0; }
 .quiet { min-height: 32px; padding: 4px 10px; font-size: 12.5px; }
 
 .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); gap: 10px; }
-@media (max-width: 359px) { .grid { grid-template-columns: 1fr; } }
+/* телефон: две плитки в ряд даже внутри карточки комнаты (там ~300 px) */
+@media (max-width: 520px) { .grid { grid-template-columns: repeat(auto-fill, minmax(132px, 1fr)); } }
+@media (max-width: 299px) { .grid { grid-template-columns: 1fr; } }
 .fold {
   border-top: 1px solid var(--line);
   padding-top: 4px;

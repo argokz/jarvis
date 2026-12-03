@@ -19,6 +19,7 @@ type Invoke = (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
 type Host = {
   __TAURI__?: { core?: { invoke?: Invoke } };
   __TAURI_INTERNALS__?: { metadata?: { currentWindow?: { label?: string } } };
+  navigator?: { userAgent?: string };
 };
 
 const invoker = (host: Host): Invoke | undefined => host.__TAURI__?.core?.invoke;
@@ -28,6 +29,11 @@ export class Desktop {
 
   get present(): boolean {
     return !!invoker(this.host);
+  }
+
+  /** Оболочка на телефоне: у неё нет ни .env ПК, ни служб, ни трея — только окно с клиентом. */
+  get mobile(): boolean {
+    return this.present && /Android|iPhone|iPad/i.test(this.host.navigator?.userAgent ?? "");
   }
 
   /** Имя окна оболочки: "main" или "quick"; в браузере — пусто. */

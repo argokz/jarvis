@@ -1,15 +1,20 @@
+import { isTv } from "./tv";
+import { handleMusicOut, type MusicOutEvent } from "./musicOut";
+import { probeLan, saveLan, savedLan } from "./lan";
 import { reactive } from "vue";
 import {
-  Api, ApiError, type AssistantMode, type ChatAttachment, type CodeRun, type CodeStatus, type CodeStep, type Confirmation,
+  Api, ApiError, whenLanLost, type AssistantMode, type ChatAttachment, type CodeRun, type CodeStatus, type CodeStep, type Confirmation,
   type JournalEvent, type Message, type PcTelemetry, type Project, type Scenario, type Scheduled, type ShipMode, type SpendingReport,
   type FlowStep, type HomeAction, type HomeItem, type HomeOverview, type Role, type SpeechCheck, type StatusReport,
-  type Try, type VoiceTimings,
+  type Try, type VoiceTimings, type CameraList,
 } from "./api";
+import { CameraPublisher, cameraAllowed, deviceId, deviceLabel, saveCameraAllowed, showHere } from "./cameras";
+import { IntercomClient, callVolume, type CallState, type Peer } from "./intercom";
 import { MicStream, Player, Recorder } from "./audio";
 import { HandsFree, type Mode as HandsFreeMode } from "./handsfree";
 import { ErrorLog, humanize, toReport } from "./errors";
 import { initial as avatarInitial, reduce as avatarReduce } from "./avatar";
-import { type Conn, forgetConn, loadConn, saveConn, storedElsewhere, wsBareUrl } from "./config";
+import { base, type Conn, forgetConn, loadConn, saveConn, storedElsewhere, wsBareUrl } from "./config";
 import {
   appendSteps, CHECK_LIMIT, type CheckState, expireChecks, lastSeq, seedRuns, settleConfirmation, staleRuns, upsertRun,
 } from "./code";
@@ -17,11 +22,12 @@ import { applyItem, type Before, cacheable, fromCache, optimistic, rollback, sna
 import { desktop, type Service, type ServiceAction } from "./desktop";
 import { Reconnecting, type Status } from "./events";
 import { mergeMessages } from "./messages";
+import { parseEntry } from "./invite";
 import { applyTheme, loadTheme, saveTheme, type ThemeMode } from "./tokens";
 import { VoiceClient } from "./voice";
 
 export type VoicePhase = "idle" | "recording" | "thinking" | "speaking";
-export type Tab = "chat" | "features" | "home" | "tasks" | "scenarios" | "projects" | "settings";
+export type Tab = "chat" | "features" | "home" | "tasks" | "scenarios" | "music" | "cinema" | "cameras" | "projects" | "settings";
 
 const FAST_KEY = "jarvis.fast";
 const STEALTH_KEY = "jarvis.stealth_notify";
@@ -88,6 +94,17 @@ export const state = reactive({
   mode: "normal" as AssistantMode,
   stealthNotify: loadStealth(),
   deviceRoom: loadDeviceRoom(),
+  cameraAllow: cameraAllowed(), // эту камеру можно смотреть с других устройств владельца
+  cameraWatchers: [] as string[], // кто смотрит камеру этого устройства прямо сейчас (плашка)
+  cameraNote: "",
+  cameras: null as CameraList | null,
+  intercomPeers: [] as Peer[], // свои устройства с открытым приложением — им можно позвонить
+  call: null as CallState,
+  callTalking: false,
+  callVolume: callVolume(),
+  callNote: "",
+  // «покажи камеру/записи» голосом или в чате: экран «Камеры» открывает нужное (at — чтобы повтор сработал)
+  show: null as null | { what: string; camera: string; sound: boolean | null; file?: string; at: number },
   tab: "chat" as Tab,
   // кто подключён: владелец, жилец, простой профиль; guest — токена нет или его не приняли: экран входа
   role: loadRole() as Role | "guest",
@@ -114,7 +131,7 @@ export const state = reactive({
   status: "offline" as Status,
   error: "",
   health: "", // сторож ядра: «функция не отвечает»; отдельно от error — следующий запрос его не стирает
-  messages: [] as Message[],
+  messages: cachedMessages(),   // последние сообщения — сразу из памяти, ядро досылает свежие
   journal: [] as JournalEvent[],
   confirmations: [] as Confirmation[],
   projects: [] as Project[],
@@ -138,6 +155,8 @@ export const state = reactive({
   // после запуска выключено: включают нажатием (звуку и микрофону нужен жест, а два слушающих окна
   // или окно вместе со службой jarvis-voice отвечали бы дважды)
   handsfree: { on: false, mode: "off" as HandsFreeMode, level: 0, error: "" },
+  notifyOn: true, // системные уведомления на этом устройстве (Android)
+  notifyBridge: false,
 });
 
 export const api = new Api(() => state.conn);
@@ -148,6 +167,7 @@ const recorder = new Recorder();
 function handleEvent(e: any): void {
   if (e.type === "hello") {
     state.confirmations = e.pending ?? [];
+    if (e.show) handleEvent(e.show); // «покажи камеру» пришла, пока приложение ещё запускалось
     // пока связи не было, события дома и расписания терялись: плитки и звонки могли устареть
     if (state.home) refreshHomeSoon();
     if (e.runs) state.runs = seedRuns(state.runs, e.runs);
@@ -211,6 +231,22 @@ function handleEvent(e: any): void {
     void refreshCode();
   } else if (e.type === "code_check") {
     state.checks = { ...state.checks, [e.project]: { ok: !!e.ok, tail: String(e.tail ?? "") } };
+  } else if (e.type === "show" && state.role === "owner") {
+    const visible = typeof document === "undefined" || document.visibilityState === "visible";
+    const here = showHere(e, {
+      label: deviceLabel(navigator.userAgent, Math.min(screen.width, screen.height), state.deviceRoom, isTv()),
+      desktop: desktop.present && !desktop.mobile,
+      visible,
+    });
+    if (here) {
+      state.tab = "cameras";
+      state.show = { what: String(e.what), camera: String(e.camera ?? ""), sound: e.sound ?? null, file: e.file, at: Date.now() };
+      if (desktop.present) void desktop.showWindow(); // окно ПК из трея — вперёд
+    }
+  } else if (e.type === "music_out" && e.device === deviceId()) {
+    handleMusicOut(e as unknown as MusicOutEvent, base(state.conn)); // музыка Jarvis — здесь, на устройстве
+  } else if (e.type === "camera") {
+    if (state.cameras) void refreshCameras(); // камера появилась, пропала или её начали смотреть
   } else if (e.type === "alert") {
     if (e.state === "ringing") alertDesktop("Jarvis", String(e.text ?? "Сработал сигнал"));
     void refreshSchedule(); // сработало, выключили или отложили — список изменился
@@ -303,9 +339,53 @@ const hands = new HandsFree({
 let handsTimer: ReturnType<typeof setInterval> | undefined;
 
 /** Включить или выключить разговор без кнопки на этом устройстве (запоминается). */
+type AndroidBridges = {
+  JarvisScreen?: { keepOn(on: boolean): void };
+  JarvisNotify?: { start(server: string, token: string): void; stop(): void; enabled(): boolean };
+};
+const android = () => globalThis as AndroidBridges;
+const HANDS_KEY = "jarvis.handsfree.always";
+const NOTIFY_KEY = "jarvis.notify";
+const remember = (key: string, on: boolean) => {
+  try {
+    localStorage.setItem(key, on ? "1" : "0");
+  } catch {
+    /* не критично */
+  }
+};
+const recalled = (key: string, dflt: boolean) => {
+  try {
+    const v = localStorage.getItem(key);
+    return v === null ? dflt : v === "1";
+  } catch {
+    return dflt;
+  }
+};
+
+/** Экран не гаснет, пока камеру смотрят/пишут или включено «Слушать» (планшет как умный дисплей). */
+export function syncKeepOn(): void {
+  android().JarvisScreen?.keepOn(state.cameraWatchers.length > 0 || state.handsfree.on);
+}
+
+/** Системные уведомления Android: фоновая служба с адресом ядра и токеном этого устройства. */
+export function syncNotify(): void {
+  const bridge = android().JarvisNotify;
+  if (!bridge) return;
+  if (state.notifyOn && state.role === "owner" && state.conn.token) bridge.start(state.conn.server, state.conn.token);
+  else bridge.stop();
+}
+
+export function setNotify(on: boolean): void {
+  state.notifyOn = on;
+  remember(NOTIFY_KEY, on);
+  syncNotify();
+}
+
 export async function setHandsFree(on: boolean): Promise<void> {
   state.handsfree.error = "";
   state.handsfree.on = on;
+  remember(HANDS_KEY, on); // «Слушать» — до выключения: после перезапуска приложения включится само
+  syncKeepOn();
   if (!on) {
     hands.stop();
     clearInterval(handsTimer);
@@ -324,6 +404,7 @@ export async function setHandsFree(on: boolean): Promise<void> {
     handsTimer = setInterval(() => hands.tick(Date.now()), 150);
   } catch (e) {
     state.handsfree.on = false;
+    syncKeepOn();
     hands.stop();
     fail("handsfree", e, (m) => (state.handsfree.error = m));
   }
@@ -366,19 +447,55 @@ export function fail(where: string, e: unknown, show: (text: string) => void = (
   void errors.report(toReport(where, e));
 }
 
-export async function refreshMessages(): Promise<void> {
-  const list = await guard(() => api.messages(150));
-  if (list) state.messages = mergeMessages(state.messages, list);
+/** Один и тот же запрос, пока он в пути (или только что пришёл), не повторяем: при запуске его просили
+ * и загрузка, и событие «hello» — по медленной связи это лишние полсекунды. */
+const inflight = new Map<string, { done: number; p: Promise<void> }>();
+function once(key: string, fn: () => Promise<void>, fresh = 1500): Promise<void> {
+  const hit = inflight.get(key);
+  // ещё в пути (done = 0) или пришёл только что — тот же ответ
+  if (hit && (!hit.done || Date.now() - hit.done < fresh)) return hit.p;
+  const entry = { done: 0, p: Promise.resolve() };
+  entry.p = fn().finally(() => (entry.done = Date.now()));
+  inflight.set(key, entry);
+  return entry.p;
 }
 
-export async function refreshProjects(): Promise<void> {
-  const projects = await guard(() => api.projects());
-  if (projects) state.projects = projects;
+const MSG_CACHE = "jarvis.messages";
+// вызывается при создании state, раньше объявления MSG_CACHE выше по файлу — поэтому ключ строкой
+function cachedMessages(): Message[] {
+  try {
+    const raw = JSON.parse(typeof localStorage === "undefined" ? "[]" : localStorage.getItem("jarvis.messages") ?? "[]");
+    return Array.isArray(raw) ? raw : [];
+  } catch {
+    return [];
+  }
 }
 
-export async function refreshSchedule(): Promise<void> {
-  const schedule = await guard(() => api.schedule());
-  if (schedule) state.schedule = schedule;
+export function refreshMessages(): Promise<void> {
+  return once("messages", async () => {
+    const list = await guard(() => api.messages(150));
+    if (!list) return;
+    state.messages = mergeMessages(state.messages, list);
+    try {
+      localStorage.setItem(MSG_CACHE, JSON.stringify(state.messages.slice(-60)));
+    } catch {
+      /* память переполнена — без кэша */
+    }
+  });
+}
+
+export function refreshProjects(): Promise<void> {
+  return once("projects", async () => {
+    const projects = await guard(() => api.projects());
+    if (projects) state.projects = projects;
+  });
+}
+
+export function refreshSchedule(): Promise<void> {
+  return once("schedule", async () => {
+    const schedule = await guard(() => api.schedule());
+    if (schedule) state.schedule = schedule;
+  });
 }
 
 /** Выключить звенящее, отложить на 10 минут или отменить запланированное. */
@@ -414,16 +531,16 @@ export async function enableScenario(id: string, enabled: boolean): Promise<void
 }
 
 export async function refreshAll(): Promise<void> {
-  const [journal, projects, confirmations] = await Promise.all([
+  // всё сразу, а не цепочкой: по медленной связи каждый лишний шаг — ещё полсекунды до готового экрана
+  const [journal, confirmations] = await Promise.all([
     guard(() => api.journal(150)),
-    guard(() => api.projects()),
     guard(() => api.confirmations()),
+    refreshProjects(),
     refreshSchedule(),
+    refreshMessages(),
   ]);
   if (journal) state.journal = journal;
-  if (projects) state.projects = projects;
   if (confirmations) state.confirmations = confirmations;
-  await refreshMessages();
 }
 
 export async function refreshStatus(): Promise<void> {
@@ -735,6 +852,25 @@ function setRole(role: Role | "guest"): void {
   }
 }
 
+/** Пришли домой (или ушли): проверяем домашний адрес ядра и переключаем запросы и ленты. */
+export async function useLanIfHome(): Promise<void> {
+  const lan = savedLan();
+  const home = !!lan && (await probeLan(lan));
+  const next = home ? lan : "";
+  if ((state.conn.lan ?? "") === next) return;
+  state.conn.lan = next;
+  if (state.conn.token) events.restart();
+}
+whenLanLost(() => {
+  if (state.conn.token) events.restart();
+});
+if (typeof window !== "undefined") {
+  window.addEventListener("online", () => void useLanIfHome());
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") void useLanIfHome();
+  });
+}
+
 export function connect(): void {
   void errors.flush(); // ошибки, накопленные без связи
   if (!state.conn.token) {
@@ -743,7 +879,18 @@ export function connect(): void {
     setRole("guest");
     return;
   }
+  // Владелец на этом устройстве уже входил — не ждём ответа /me, грузим всё параллельно с ним
+  const early = state.role === "owner";
   void (async () => {
+    // дома — сразу напрямую (проверка домашнего адреса — доли секунды; вне дома она просто не ответит)
+    const lan = savedLan();
+    if (lan && !state.conn.lan && (await probeLan(lan))) state.conn.lan = lan;
+    if (early) {
+      events.restart();
+      void refreshAll();
+      void refreshStatus();
+      void refreshCode();
+    }
     let who: Awaited<ReturnType<typeof api.me>> | undefined;
     try {
       who = await api.me(); // по роли решаем, что этому подключению показывать и запрашивать
@@ -756,13 +903,17 @@ export function connect(): void {
       }
       state.error = e instanceof Error ? e.message : String(e); // ядро недоступно — пробуем ленту, она переподключится сама
     }
+    if (who?.lan !== undefined && who.lan !== savedLan()) {
+      saveLan(who.lan);                                    // ядро сообщило свой домашний адрес
+      void useLanIfHome();
+    }
     if (who) {
       if (who.role !== state.role && who.role === "resident") state.tab = "home"; // только что вошёл жилец
       setRole(who.role);
       state.user = who.user;
       state.assistant = who.name;
     }
-    events.restart();
+    if (!early || state.role !== "owner") events.restart();
     if (state.role === "simple") {
       void refreshHome(); // остального простому профилю ядро не отдаст
       return;
@@ -774,10 +925,94 @@ export function connect(): void {
       void refreshSchedule();
       return;
     }
-    void refreshAll();
-    void refreshStatus(); // имя ассистента нужно подсказкам на всех вкладках
-    void refreshCode();
+    if (!early) {
+      void refreshAll();
+      void refreshStatus(); // имя ассистента нужно подсказкам на всех вкладках
+      void refreshCode();
+    }
+    syncCamera();
+    state.notifyOn = recalled(NOTIFY_KEY, true);
+    state.notifyBridge = !!android().JarvisNotify;
+    syncNotify();
+    if (recalled(HANDS_KEY, false) && !state.handsfree.on) void setHandsFree(true); // слушал до закрытия — слушает снова
   })();
+}
+
+// --- камеры ------------------------------------------------------------------------------------------
+const camera = new CameraPublisher({
+  url: () => wsBareUrl(state.conn, "/cameras/ws"),
+  token: () => state.conn.token,
+  name: () => deviceLabel(navigator.userAgent, Math.min(screen.width, screen.height), state.deviceRoom, isTv()),
+  onViewers: (names) => {
+    state.cameraWatchers = names;
+    syncKeepOn(); // Android: пока смотрят или пишут — экран не гаснет, иначе приложение засыпает и камера обрывается
+  },
+  onError: (text) => (state.cameraNote = text),
+});
+
+const myLabel = () => deviceLabel(navigator.userAgent, Math.min(screen.width, screen.height), state.deviceRoom, isTv());
+const intercom = new IntercomClient({
+  url: () => wsBareUrl(state.conn, "/intercom/ws"),
+  token: () => state.conn.token,
+  id: () => deviceId(),
+  name: myLabel,
+  onPeers: (p) => (state.intercomPeers = p),
+  onCall: (c) => {
+    state.call = c;
+    state.callTalking = false;
+    if (c) state.callNote = "";
+  },
+  onNote: (t) => (state.callNote = t),
+  onIncoming: () => void (desktop.present && desktop.showWindow()),
+});
+export const callDevice = (id: string) => {
+  state.callNote = "";
+  intercom.dial(id);
+};
+export const hangUp = () => intercom.hangup();
+export function setCallVolume(v: number): void {
+  state.callVolume = intercom.volume(v);
+}
+export function callTalk(on: boolean): void {
+  state.callTalking = on;
+  intercom.talk(on);
+}
+
+/** Публиковать камеру, только если здесь разрешено и вошёл владелец (смотреть может только он). */
+export function syncCamera(): void {
+  if (state.cameraAllow && state.role === "owner" && state.conn.token) camera.start();
+  else camera.stop();
+  // переговорное — на всех устройствах владельца: позвонить можно туда, где открыто приложение
+  if (state.role === "owner" && state.conn.token) intercom.start();
+  else intercom.stop();
+}
+
+export function setCameraAllow(on: boolean): void {
+  state.cameraAllow = on;
+  state.cameraNote = "";
+  saveCameraAllowed(on);
+  syncCamera();
+}
+
+/** Плашка «камеру смотрят» → Остановить: всех зрителей отключаем сразу. */
+export function stopCameraWatchers(): void {
+  camera.kick();
+}
+
+export async function refreshCameras(): Promise<void> {
+  const got = await guard(() => api.cameras());
+  if (got) state.cameras = got;
+}
+
+export async function setPcCamera(allow: boolean): Promise<void> {
+  const got = await guard(() => api.cameraPc(allow));
+  if (got) state.cameras = got;
+}
+
+/** Полный адрес потока для <img>: ссылка с одноразовым билетом. */
+export async function cameraStreamUrl(source: string): Promise<string> {
+  const { url } = await api.cameraTicket(source);
+  return base(state.conn) + url;
 }
 
 /** Вход по коду от владельца: код меняется на постоянный токен этого устройства. Возвращает ошибку или "". */
@@ -793,9 +1028,32 @@ export async function signIn(server: string, code: string): Promise<string> {
   }
 }
 
+/**
+ * Единственная точка входа: код, ссылка-приглашение (из QR) или токен владельца — в одно поле.
+ * Возвращает текст ошибки или пустую строку.
+ */
+export async function signInEntry(server: string, text: string): Promise<string> {
+  const entry = parseEntry(text, server.trim());
+  if (!entry) return "Не похоже ни на код (8 знаков), ни на ссылку-приглашение, ни на токен.";
+  if (!entry.server) return "Укажите адрес ядра.";
+  if ("code" in entry) return signIn(entry.server, entry.code);
+  const conn = { server: entry.server, token: entry.token };
+  try {
+    await new Api(() => conn).me(); // токен проверяем до того, как запомнить
+    updateConn(conn);
+    state.error = "";
+    return "";
+  } catch (e) {
+    return e instanceof ApiError && e.status === 401 ? "Токен не подошёл." : e instanceof Error ? e.message : String(e);
+  }
+}
+
 /** Выйти: забыть токен на этом устройстве (доступ у владельца остаётся, пока он его не заберёт). */
 export function signOut(): void {
   events.stop();
+  camera.stop();
+  intercom.stop();
+  android().JarvisNotify?.stop();
   voice.close();
   state.conn = { server: state.conn.server, token: "" };
   saveConn(state.conn);
@@ -904,14 +1162,16 @@ async function attempt(fn: () => Promise<unknown>): Promise<string> {
   }
 }
 
-export async function refreshCode(): Promise<void> {
-  try {
-    state.code = await api.codeStatus();
-    if (typeof state.code.probing === "boolean") state.probing = state.code.probing; // ядро знает точно
-  } catch {
-    state.code = null; // ядро без запусков кода — просто не показываем блок
-  }
-  if (!state.probing) stopProbeWatch();
+export function refreshCode(): Promise<void> {
+  return once("code", async () => {
+    try {
+      state.code = await api.codeStatus();
+      if (typeof state.code.probing === "boolean") state.probing = state.code.probing; // ядро знает точно
+    } catch {
+      state.code = null; // ядро без запусков кода — просто не показываем блок
+    }
+    if (!state.probing) stopProbeWatch();
+  });
 }
 
 // Проба идёт минуты; если событие code_probe потеряется, «Проверяю…» не должно висеть вечно:

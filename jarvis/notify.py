@@ -1,11 +1,48 @@
 """Уведомления вне текущего канала: Telegram и push через ntfy (работает на Android без GMS)."""
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import logging
+import time
+from collections import deque
 
 import httpx
 
 log = logging.getLogger("jarvis.notify")
+
+
+class AppInbox:
+    """Уведомления для приложения Jarvis на телефоне и планшете: оно держит долгий опрос и показывает их
+    системными уведомлениями Android. Хранится только последняя сотня, в памяти."""
+
+    def __init__(self, keep: int = 100, clock=time.time):
+        self.items: deque[dict] = deque(maxlen=keep)
+        self.last = 0
+        self._clock = clock
+        self._changed = asyncio.Event()
+
+    def add(self, title: str, text: str, priority: int = 3, kind: str = "info") -> dict:
+        self.last += 1
+        item = {"id": self.last, "ts": self._clock(), "title": title[:80], "text": text[:1500],
+                "priority": priority, "kind": kind}
+        self.items.append(item)
+        self._changed.set()
+        self._changed = asyncio.Event()
+        return item
+
+    def since(self, after: int) -> list[dict]:
+        return [i for i in self.items if i["id"] > after]
+
+    async def wait(self, after: int, timeout: float) -> list[dict]:
+        """Новые уведомления после after; нет — ждать до timeout. after < 0 — только узнать, с какого id начинать."""
+        if after < 0 or after > self.last:          # первый запрос или ядро перезапускалось — старое не повторяем
+            return []
+        if (got := self.since(after)):
+            return got
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(self._changed.wait(), timeout)
+        return self.since(after)
 
 
 class Notifier:
@@ -16,6 +53,7 @@ class Notifier:
         self.ntfy_url, self.ntfy_topic, self.ntfy_token = ntfy_url.rstrip("/"), ntfy_topic, ntfy_token
         self._http = client
         self.focus_mode = lambda: False  # в режиме «работаю» обычные push на телефон не шлются (только срочные priority>=5)
+        self.app = AppInbox()            # системные уведомления приложения Jarvis на Android (долгий опрос)
 
     def use_telegram(self, bot, chat_ids) -> None:
         self._bot, self._chats = bot, list(chat_ids)
@@ -47,6 +85,7 @@ class Notifier:
         await self._telegram(text)
         if priority < 5 and self.focus_mode():
             return
+        self.app.add(title, text, priority)            # свои устройства — текст целиком
         if private:
             where = "в Telegram" if self.telegram else "в приложении Jarvis"
             await self._push(f"Подробности — {where}.", title, priority, ["robot"])
@@ -70,6 +109,7 @@ class Notifier:
         if not buttons:
             body += "\n\nОтвет — в приложении Jarvis."
         await self._telegram(body, markup)
+        self.app.add("Нужно подтверждение", title + (f"\n{details[:300]}" if details else ""), 5, "confirm")
         hint = "Откройте приложение или Telegram, чтобы ответить." if buttons else "Ответ — в приложении Jarvis."
         await self._push(f"{title}\n{hint}", "Нужно подтверждение", 5, ["warning"])
 
@@ -84,7 +124,24 @@ class Notifier:
                 row.insert(0, InlineKeyboardButton(text="⏹ Стоп", callback_data=f"al:{item_id}:s"))
             markup = InlineKeyboardMarkup(inline_keyboard=[row])
         await self._telegram("🔔 " + text, markup)
+        self.app.add("🔔 Jarvis", text, priority, "alarm")
         await self._push(text, "Jarvis", priority, ["alarm_clock"])
+
+    async def send_photos(self, photos: list[tuple[bytes, str]]) -> int:
+        """Кадры (JPEG, подпись) — в Telegram владельцу. Вернёт, сколько ушло."""
+        if not self.telegram or not photos:
+            return 0
+        from aiogram.types import BufferedInputFile
+
+        sent = 0
+        for chat in self._chats:
+            for i, (jpg, caption) in enumerate(photos[:10]):
+                try:
+                    await self._bot.send_photo(chat, BufferedInputFile(jpg, f"jarvis-{i}.jpg"), caption=caption[:1000])
+                    sent += 1
+                except Exception:
+                    log.exception("не удалось отправить фото в Telegram")
+        return sent
 
     async def _telegram(self, text: str, markup=None) -> None:
         if not self.telegram:

@@ -132,6 +132,48 @@ async def test_next_previous_and_stop():
     assert d.runs[-1] == ("http://stream/live/1", 0.0)       # прямой эфир не перематывается
 
 
+async def test_queue_jump_add_remove_shuffle_like_in_the_yandex_app():
+    d = Deck()
+    p = d.player()
+    assert p.add(tracks(1)) == "Играет: Кино — Песня 1"                  # пусто — просто играть
+    p.play(tracks(4))
+    await settle()
+    assert p.jump(2) == "Играет: Кино — Песня 3" and d.procs[0].killed
+    await settle()
+    assert d.runs[-1] == ("http://stream/t3/1", 0.0)
+    extra = Track("Звезда", "Кино", 200.0, "fake", "x")
+    assert p.add([extra], next_=True) == "Следующим: Кино — Звезда"
+    assert [t.ref for t in p.queue] == ["t1", "t2", "t3", "x", "t4"]
+    assert p.add([extra]) == "В очереди: Кино — Звезда" and p.queue[-1].ref == "x"
+    assert p.remove(0) == "Убрал: Кино — Песня 1" and p.index == 1 and p.current.ref == "t3"   # текущий не сбился
+    assert p.remove(1).startswith("Убрал, играет: Кино — Звезда")
+    p.shuffle()
+    assert p.queue[:2] == [t for t in p.queue[:2]] and sorted(t.ref for t in p.queue[2:]) == ["t4", "x"]
+    with pytest.raises(MusicError):
+        p.jump(10)
+    p.stop()
+
+
+async def test_repeat_one_and_all():
+    d = Deck()
+    p = d.player()
+    p.play(tracks(2))
+    await settle()
+    p.set_repeat("one")
+    await d.end()
+    assert d.runs[-1] == ("http://stream/t1/1", 0.0) and p.index == 0       # тот же трек заново
+    p.set_repeat("all")
+    await d.end()
+    await d.end()
+    assert p.index == 0 and p.state == "playing"                             # после последнего — снова первый
+    p.set_repeat("off")
+    await d.end()
+    await d.end()
+    assert p.state == "stopped"
+    with pytest.raises(MusicError):
+        p.set_repeat("twice")
+
+
 async def test_stream_that_does_not_open_is_asked_again_then_skipped():
     d = Deck()
     p = d.player()
@@ -678,11 +720,83 @@ async def test_music_play_on_the_station_and_refusals():
              (only_station, {"query": "x", "where": "pc"}, "на компьютере не подключена"),
              (make(("youtube",))[0], {"query": "x", "source": "yandex"}, "источник «yandex» не подключён"),
              (make(("youtube",), found=0)[0], {"query": "абракадабра"}, "ничего не нашлось"),
-             (make(("youtube",))[0], {"query": "x", "where": "kitchen"}, "where")]
+             (make(("youtube",))[0], {"query": "x", "where": "kitchen"}, "не знаю, где это")]
     for m, args, why in cases:
         with pytest.raises(MusicError, match=why):
             await m.play(args)
     assert not make(())[0].available and only_station.available
+
+
+async def test_music_plays_on_several_places_at_once(monkeypatch):
+    from jarvis import music_tv
+    monkeypatch.setattr(music_tv, "STOP_DELAY", 0)
+    d = Deck()
+    p = d.player()
+    events, ha = [], []
+
+    class FakeStation:
+        async def find(self):
+            return "media_player.st"
+
+        async def _request(self, method, path, json=None):
+            ha.append((path, json))
+
+        async def control(self, action):
+            ha.append(("control", action))
+
+    streams = music_tv.Streams(clock=lambda: d.now)
+    p.devices = lambda: {"tab1": "Планшет", "ph2": "Телефон · Кухня"}
+    p.device_sink = lambda dev, name: music_tv.DeviceOut(dev, name, events.append, streams)
+    p.sinks["station"] = music_tv.StationOut(FakeStation())
+    m = Music([], None)
+    m.player = p
+    assert m.places("планшет, станция") == {"dev:tab1", "station"}
+    assert m.places("компьютер и на телефоне") == {"pc", "dev:ph2"}
+    yandex = [Track(f"Песня {i}", "Кино", 200.0, "yandex", f"{i}:5") for i in (1, 2)]
+    p.play(yandex)
+    await settle()
+    d.now += 30
+    p.set_outputs(["pc", "dev:tab1", "station"])
+    await settle()
+    assert d.runs[-1] == ("http://stream/1:5/1", 30.0)                        # компьютер — с той же секунды
+    play = events[-1]
+    assert play["action"] == "play" and play["device"] == "tab1" and play["offset"] == 30.0
+    assert streams.link(play["key"]) == "http://stream/1:5/1"
+    assert ha[-1] == ("/api/services/media_player/play_media",
+                      {"entity_id": "media_player.st", "media_content_id": "1", "media_content_type": "track"})
+    p.control("pause")
+    await settle()
+    await asyncio.sleep(0.01)
+    assert events[-1] == {"type": "music_out", "device": "tab1", "action": "stop"} and ha[-1] == ("control", "pause")
+    with pytest.raises(MusicError, match="нет на связи"):
+        p.set_outputs(["dev:нет"])
+    with pytest.raises(MusicError, match="хотя бы одно"):
+        p.set_outputs([])
+    p.stop()
+
+
+async def test_queue_and_second_survive_a_restart(tmp_path):
+    d = Deck()
+    p = d.player()
+    p.state_file = tmp_path / "q.json"
+    p.play(tracks(3))
+    await settle()
+    p.now = "Моя волна"
+    p.control("next")
+    await settle()
+    d.now += 42
+    p.control("pause")
+    q = Deck().player()
+    q.state_file = p.state_file
+    more = object()
+    assert q.restore(more) is True
+    assert q.state == "paused" and q.current.ref == "t2" and q.offset == 42.0 and q.now == "Моя волна"
+    assert q._more is None and len(q.queue) == 3 and q.queue[0].url == ""       # адрес потока не хранится
+    p.stop()
+    assert Deck().player().restore() is False                       # нет файла
+    r = Deck().player()
+    r.state_file = p.state_file
+    assert r.restore() is False                                     # остановили — нечего продолжать
 
 
 def test_long_titles_are_not_read_aloud():
@@ -696,7 +810,7 @@ def test_long_titles_are_not_read_aloud():
 def test_tool_describes_only_what_is_connected():
     both = make(("youtube", "yandex"), station=True, default="yandex")[0].tool()
     assert both["name"] == "music_play" and both["input_schema"]["required"] == ["query"]
-    assert both["input_schema"]["properties"]["where"]["enum"] == ["pc", "station"]
+    assert both["input_schema"]["properties"]["where"]["type"] == "string" and "station — Яндекс Станция" in both["description"]
     assert both["input_schema"]["properties"]["source"]["enum"] == ["youtube", "yandex"]
     assert "по умолчанию yandex" in both["description"] and "моя волна" in both["description"]
     plain = make(("youtube",))[0].tool()
@@ -973,3 +1087,44 @@ def test_voice_without_music_changes_nothing(monkeypatch):
     with client.websocket_connect("/ws") as ws:
         ws.receive_json()
         assert turn(ws, speech, "Клод, который час?")[-1] == {"type": "done", "turn": 1}
+
+
+async def test_music_moves_to_the_tv_and_back_from_the_same_second(monkeypatch):
+    from jarvis import music_tv
+    monkeypatch.setattr(music_tv, "STOP_DELAY", 0)
+
+    class TvAdb:
+        def __init__(self):
+            self.calls = []
+
+        async def shell(self, *cmd, **kw):
+            self.calls.append(cmd)
+            return ""
+
+    async def base():
+        return "https://core.ts.net"
+
+    d, adb = Deck(), TvAdb()
+    p = d.player()
+    p.tv_out = music_tv.TvOut(adb, base, clock=lambda: d.now)
+    p.play(tracks(2))
+    await settle()
+    d.now += 50
+    p.set_output("tv")
+    await settle()
+    start = adb.calls[-1]
+    assert start[:2] == ("am", "start") and "org.videolan.vlc" in start and ("--el", "position", "50000") == start[-3:]
+    key = start[start.index("-d") + 1].rsplit("/", 1)[-1]
+    assert p.tv_out.link(key) == "http://stream/t1/1" and p.tv_out.link("чужой") is None
+    assert d.procs[0].killed and len(d.runs) == 1               # компьютер замолчал, на ТВ играет
+    p.control("pause")
+    await settle()
+    await asyncio.sleep(0.01)
+    assert adb.calls[-1] == ("am", "force-stop", "org.videolan.vlc")   # пауза гасит VLC
+    p.set_output("pc")
+    p.control("play")
+    await settle()
+    assert d.runs[-1] == ("http://stream/t1/1", 50.0)
+    p.tv_out = None
+    with pytest.raises(MusicError, match="не подключён по ADB"):
+        p.set_output("tv")

@@ -1,28 +1,55 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from "vue";
-import AvatarView from "./components/AvatarView.vue";
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref } from "vue";
 import Character from "./components/Character.vue";
+import Logo from "./components/Logo.vue";
 import ChatView from "./components/ChatView.vue";
-import DeviceSheet from "./components/DeviceSheet.vue";
-import FeaturesView from "./components/FeaturesView.vue";
 import HomeView from "./components/HomeView.vue";
 import Icon, { type IconName } from "./components/Icon.vue";
-import ProjectSheet from "./components/ProjectSheet.vue";
-import ProjectsView from "./components/ProjectsView.vue";
-import QuickView from "./components/QuickView.vue";
-import RunSheet from "./components/RunSheet.vue";
-import ScenariosView from "./components/ScenariosView.vue";
-import SettingsView from "./components/SettingsView.vue";
 import SignInView from "./components/SignInView.vue";
-import SimpleView from "./components/SimpleView.vue";
-import TasksView from "./components/TasksView.vue";
 import { settle } from "./lib/avatar";
 import { desktop } from "./lib/desktop";
 import { usd } from "./lib/format";
 import { splitTabs } from "./lib/nav";
 import type { AssistantMode } from "./lib/api";
-import { adoptLocal, connect, scheduleAction, setTheme, state, switchMode, type Tab } from "./lib/state";
+import {
+  adoptLocal, callTalk, connect, hangUp, scheduleAction, setCallVolume, setCameraAllow, setTheme, state, stopCameraWatchers, switchMode,
+  type Tab,
+} from "./lib/state";
 import type { ThemeMode } from "./lib/tokens";
+
+// Экраны, кроме чата, дома и входа, — отдельными частями: первый экран рисуется быстрее (на ТВ заметно),
+// а остальные подгружаются в простое, чтобы переход на вкладку был мгновенным.
+const LOADERS = {
+  AvatarView: () => import("./components/AvatarView.vue"),
+  DeviceSheet: () => import("./components/DeviceSheet.vue"),
+  FeaturesView: () => import("./components/FeaturesView.vue"),
+  ProjectSheet: () => import("./components/ProjectSheet.vue"),
+  ProjectsView: () => import("./components/ProjectsView.vue"),
+  CamerasView: () => import("./components/CamerasView.vue"),
+  MusicView: () => import("./components/MusicView.vue"),
+  CinemaView: () => import("./components/CinemaView.vue"),
+  QuickView: () => import("./components/QuickView.vue"),
+  RunSheet: () => import("./components/RunSheet.vue"),
+  ScenariosView: () => import("./components/ScenariosView.vue"),
+  SettingsView: () => import("./components/SettingsView.vue"),
+  SimpleView: () => import("./components/SimpleView.vue"),
+  TasksView: () => import("./components/TasksView.vue"),
+};
+const AvatarView = defineAsyncComponent(LOADERS.AvatarView);
+const DeviceSheet = defineAsyncComponent(LOADERS.DeviceSheet);
+const FeaturesView = defineAsyncComponent(LOADERS.FeaturesView);
+const ProjectSheet = defineAsyncComponent(LOADERS.ProjectSheet);
+const ProjectsView = defineAsyncComponent(LOADERS.ProjectsView);
+const CamerasView = defineAsyncComponent(LOADERS.CamerasView);
+const MusicView = defineAsyncComponent(LOADERS.MusicView);
+const CinemaView = defineAsyncComponent(LOADERS.CinemaView);
+const QuickView = defineAsyncComponent(LOADERS.QuickView);
+const RunSheet = defineAsyncComponent(LOADERS.RunSheet);
+const ScenariosView = defineAsyncComponent(LOADERS.ScenariosView);
+const SettingsView = defineAsyncComponent(LOADERS.SettingsView);
+const SimpleView = defineAsyncComponent(LOADERS.SimpleView);
+const TasksView = defineAsyncComponent(LOADERS.TasksView);
+const preload = () => Object.values(LOADERS).forEach((load) => void load().catch(() => undefined));
 
 const ALL_TABS: { id: Tab; label: string; icon: IconName }[] = [
   { id: "chat", label: "Чат", icon: "chat" },
@@ -30,6 +57,9 @@ const ALL_TABS: { id: Tab; label: string; icon: IconName }[] = [
   { id: "features", label: "Функции", icon: "features" },
   { id: "tasks", label: "Задачи", icon: "tasks" },
   { id: "scenarios", label: "Сценарии", icon: "scenarios" },
+  { id: "music", label: "Музыка", icon: "music" },
+  { id: "cinema", label: "Кино", icon: "film" },
+  { id: "cameras", label: "Камеры", icon: "camera" },
   { id: "projects", label: "Проекты", icon: "projects" },
   { id: "settings", label: "Настройки", icon: "settings" },
 ];
@@ -108,6 +138,9 @@ onMounted(async () => {
   await adoptLocal();
   if (!state.conn.token) state.tab = "settings";
   connect();
+  const idle = (globalThis as { requestIdleCallback?: (cb: () => void) => void }).requestIdleCallback;
+  if (idle) idle(preload);
+  else setTimeout(preload, 1500);
 });
 onBeforeUnmount(() => {
   window.removeEventListener("keydown", onKey);
@@ -164,6 +197,7 @@ onBeforeUnmount(() => {
       </div>
 
       <div class="side-foot">
+        <Logo :size="20" class="side-logo" />
         <button
           v-if="state.role === 'owner'" type="button" class="ghost mode-btn" :title="MODE_META[state.mode].hint"
           @click="cycleMode"
@@ -197,10 +231,10 @@ onBeforeUnmount(() => {
           <span v-if="state.role === 'resident' && state.user" class="who"> · {{ state.user }}</span>
         </strong>
         <button
-          v-if="state.role === 'owner'" type="button" class="ghost icon-only mobile-only"
-          :title="MODE_META[state.mode].hint" @click="cycleMode"
+          v-if="state.role === 'owner'" type="button" class="ghost mobile-only mode-chip"
+          :title="MODE_META[state.mode].hint" :aria-label="MODE_META[state.mode].hint" @click="cycleMode"
         >
-          {{ MODE_META[state.mode].icon }}
+          {{ MODE_META[state.mode].icon }} <span>{{ MODE_META[state.mode].short }}</span>
         </button>
         <button
           type="button" class="ghost icon-only mobile-only" :title="THEME_LABEL[state.theme]"
@@ -208,11 +242,40 @@ onBeforeUnmount(() => {
         >
           <Icon :name="THEME_ICON[state.theme]" :size="18" />
         </button>
-        <span class="status pill-status mobile-only" :class="state.status" :title="state.conn.server">
-          <i></i>{{ statusText }}
+        <!-- на связи — только точка: текст нужен, когда что-то не так -->
+        <span
+          class="status pill-status mobile-only" :class="[state.status, { quiet: state.status === 'online' }]"
+          :title="`${statusText}: ${state.conn.server}`" :aria-label="statusText" role="status"
+        >
+          <i></i><span v-if="state.status !== 'online'">{{ statusText }}</span>
         </span>
       </header>
 
+      <!-- разговор с другим своим устройством: говорить — удерживая кнопку; завершить — всегда видно -->
+      <div v-if="state.call" class="banner call-banner" role="status">
+        <span class="rec" aria-hidden="true"></span>
+        <span v-if="state.call.role === 'caller'">Разговор с «{{ state.call.name }}»: удерживайте кнопку и говорите, отпустите — слушайте</span>
+        <span v-else>Разговор: «{{ state.call.name }}» слышит этот микрофон и говорит с вами</span>
+        <button
+          v-if="state.call.role === 'caller'" type="button" class="talk" :class="{ on: state.callTalking }"
+          @pointerdown.prevent="callTalk(true)" @pointerup="callTalk(false)" @pointercancel="callTalk(false)"
+          @pointerleave="state.callTalking && callTalk(false)" @contextmenu.prevent
+        >{{ state.callTalking ? "🎙 Говорите…" : "🎙 Удерживайте" }}</button>
+        <span class="vol" role="group" aria-label="Громкость собеседника">
+          <button type="button" class="small" aria-label="Тише" :disabled="state.callVolume <= 1" @click="setCallVolume(state.callVolume - 1)">🔉</button>
+          <span class="small">{{ state.callVolume }}</span>
+          <button type="button" class="small" aria-label="Громче" :disabled="state.callVolume >= 5" @click="setCallVolume(state.callVolume + 1)">🔊</button>
+        </span>
+        <button type="button" class="small danger" @click="hangUp()">Завершить</button>
+      </div>
+      <div v-else-if="state.callNote" class="banner err-banner" @click="state.callNote = ''">{{ state.callNote }}</div>
+      <!-- камеру этого устройства смотрят: видно всегда, остановить — в одно касание -->
+      <div v-if="state.cameraWatchers.length" class="banner cam-banner" role="status">
+        <span class="rec" aria-hidden="true"></span>
+        <span>Камеру этого устройства смотрят: {{ state.cameraWatchers.join(", ") }}</span>
+        <button type="button" class="small danger" @click="stopCameraWatchers()">Остановить</button>
+        <button type="button" class="small ghost" title="Запретить смотреть камеру этого устройства" @click="setCameraAllow(false)">Запретить</button>
+      </div>
       <div v-if="state.confirmations.length && state.tab !== 'tasks'" class="banner warn-banner" @click="state.tab = 'tasks'">
         <Icon name="alert" :size="18" />
         <span>Нужно подтверждение ({{ state.confirmations.length }}) — открыть</span>
@@ -239,6 +302,9 @@ onBeforeUnmount(() => {
         <TasksView v-else-if="state.tab === 'tasks'" />
         <ScenariosView v-else-if="state.tab === 'scenarios'" />
         <ProjectsView v-else-if="state.tab === 'projects'" />
+        <CamerasView v-else-if="state.tab === 'cameras'" />
+        <MusicView v-else-if="state.tab === 'music'" />
+        <CinemaView v-else-if="state.tab === 'cinema'" />
         <SettingsView v-else @saved="state.tab = 'chat'" />
       </main>
     </div>
@@ -253,7 +319,7 @@ onBeforeUnmount(() => {
   height: 100%;
   display: flex;
   flex-direction: column;
-  padding-top: env(safe-area-inset-top);
+  padding-top: var(--safe-top);
 }
 .body { flex: 1; min-height: 0; min-width: 0; display: flex; flex-direction: column; order: -1; }
 .desktop-only, .brand, .side-foot { display: none; }
@@ -264,9 +330,7 @@ onBeforeUnmount(() => {
   gap: 8px;
   padding: 10px 16px;
   border-bottom: 1px solid var(--line);
-  background: var(--glass);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
+  background: var(--bg);
   z-index: 4;
 }
 .top-title { margin-right: auto; font-size: 16px; font-weight: 650; }
@@ -274,14 +338,16 @@ onBeforeUnmount(() => {
 .icon-only { padding: 6px; min-width: 36px; min-height: 36px; border-radius: 999px; color: var(--muted); }
 
 .face {
-  width: 38px; height: 38px; padding: 0; border: 1px solid var(--line);
+  width: 40px; height: 40px; padding: 0; border: 1px solid var(--line); overflow: hidden;
   background: var(--surface); border-radius: 50%; flex: none; box-shadow: none;
 }
-.face:hover { background: var(--surface-2); border-color: var(--line-strong); }
-.face :deep(svg) { width: 36px; height: 36px; }
+@media (hover: hover) { .face:hover { background: var(--surface-2); border-color: var(--line-strong); } }
+.face :deep(svg) { width: 44px; height: 44px; margin: -2px; } /* у робота в рисунке поля под волны — в кнопке они не нужны */
 
 .status { font-size: 12.5px; color: var(--muted); display: inline-flex; align-items: center; gap: 6px; }
 .pill-status { padding: 4px 10px; border-radius: 999px; background: var(--surface); border: 1px solid var(--line); }
+.pill-status.quiet { padding: 6px; background: transparent; border-color: transparent; }
+.mode-chip { min-height: 34px; padding: 0 10px; border-radius: 999px; font-size: 13px; gap: 4px; color: var(--muted); }
 .status i { width: 8px; height: 8px; border-radius: 50%; background: var(--danger); flex: none; }
 .status.online i { background: var(--ok); box-shadow: 0 0 8px color-mix(in srgb, var(--ok) 60%, transparent); }
 .status.connecting i { background: var(--warn); }
@@ -303,6 +369,19 @@ onBeforeUnmount(() => {
   border-color: color-mix(in srgb, var(--warn) 38%, transparent);
   color: var(--text);
 }
+.cam-banner {
+  flex-wrap: wrap; cursor: default;
+  background: color-mix(in srgb, var(--danger) 12%, var(--surface));
+  border-color: color-mix(in srgb, var(--danger) 40%, var(--surface));
+}
+.call-banner { flex-wrap: wrap; cursor: default; background: color-mix(in srgb, var(--ok) 12%, var(--surface)); border-color: color-mix(in srgb, var(--ok) 40%, var(--surface)); }
+.call-banner .rec { width: 10px; height: 10px; border-radius: 50%; background: var(--ok); flex: none; animation: rec 1.4s ease-in-out infinite; }
+.vol { display: inline-flex; align-items: center; gap: 6px; }
+.vol button { min-width: 40px; }
+.talk { min-height: 48px; padding: 0 18px; border-radius: 24px; touch-action: none; user-select: none; -webkit-user-select: none; }
+.talk.on { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
+.cam-banner .rec { width: 10px; height: 10px; border-radius: 50%; background: var(--danger); flex: none; animation: rec 1.4s ease-in-out infinite; }
+@keyframes rec { 50% { opacity: .35; } }
 .err-banner {
   background: color-mix(in srgb, var(--danger) 13%, var(--surface));
   border-color: color-mix(in srgb, var(--danger) 36%, transparent);
@@ -324,10 +403,8 @@ main > :deep(*:not(.home):not(.cols)) { width: 100%; max-width: 860px; margin-le
   grid-auto-columns: minmax(0, 1fr);
   position: relative;
   border-top: 1px solid var(--line);
-  padding: 4px 6px calc(4px + env(safe-area-inset-bottom));
-  background: var(--surface-glass);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
+  padding: 4px 6px calc(4px + var(--safe-bottom));
+  background: var(--surface);
   z-index: 5;
 }
 .nav-btn {
@@ -348,10 +425,17 @@ main > :deep(*:not(.home):not(.cols)) { width: 100%; max-width: 860px; margin-le
   min-height: 50px;
   min-width: 0;
 }
-.nav-btn .lbl { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.nav-btn.active { color: var(--accent); font-weight: 600; }
-.nav-btn:hover:not(:disabled) { background: color-mix(in srgb, var(--surface-2) 65%, transparent); color: var(--text); }
-.nav-btn.active:hover:not(:disabled) { color: var(--accent); }
+.nav-btn .lbl { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+/* активная вкладка — иконка в «таблетке» и яркая подпись: видно с одного взгляда, где ты */
+.nav-btn .icon {
+  display: flex; align-items: center; justify-content: center;
+  width: 56px; height: 30px; border-radius: 999px; transition: background-color var(--motion), color var(--motion);
+}
+.nav-btn.active { color: var(--text); font-weight: 650; }
+.nav-btn.active .icon { background: color-mix(in srgb, var(--accent) 24%, var(--surface)); color: var(--accent); }
+@media (hover: hover) { .nav-btn:hover:not(:disabled) { background: transparent; color: var(--text); } }
+@media (hover: hover) { .nav-btn:hover:not(:disabled) .icon { background: var(--surface-2); } }
+@media (hover: hover) { .nav-btn.active:hover:not(:disabled) .icon { background: color-mix(in srgb, var(--accent) 30%, var(--surface)); } }
 
 .more {
   position: absolute;
@@ -404,7 +488,7 @@ main > :deep(*:not(.home):not(.cols)) { width: 100%; max-width: 860px; margin-le
     flex-direction: column;
     width: 220px;
     flex: none;
-    padding: 14px 10px calc(14px + env(safe-area-inset-bottom));
+    padding: 14px 10px calc(14px + var(--safe-bottom));
     gap: 3px;
     border-top: 0;
     border-right: 1px solid var(--line);
@@ -436,6 +520,7 @@ main > :deep(*:not(.home):not(.cols)) { width: 100%; max-width: 860px; margin-le
   }
   .dot { position: static; margin-left: auto; }
 
+  .side-logo { padding: 4px 8px 6px; opacity: 0.92; }
   .side-foot {
     display: flex;
     flex-direction: column;

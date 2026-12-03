@@ -1,14 +1,29 @@
 export interface Conn {
   server: string; // https://pc.tailnet.ts.net или http://127.0.0.1:8000
   token: string;
+  /** дома: адрес ядра в домашней сети (http://192.168.…:8010), проверенный, — напрямую, без Tailscale */
+  lan?: string;
+}
+
+/** Куда идут запросы: дома — в домашнюю сеть, иначе — на основной адрес. */
+export function base(c: Conn): string {
+  return (c.lan || c.server).replace(/\/+$/, "");
 }
 
 const KEY = "jarvis.conn";
 
-/** Если приложение открыто с самого ядра (/app/), сервер — тот же адрес. */
-export function defaultServer(loc?: { origin: string; pathname: string }): string {
+/** Ядро из tailnet: Tailscale Serve проксирует https на 127.0.0.1:8010 ПК. Им пользуется телефон. */
+export const TAILNET_SERVER = "https://hatboy-linux.tail0cf17.ts.net";
+
+/**
+ * Если приложение открыто с самого ядра (/app/), сервер — тот же адрес. Приложение на телефоне ходит
+ * к ядру через tailnet: на самом телефоне ядра нет. Иначе — ядро на этом ПК.
+ */
+export function defaultServer(loc?: { origin: string; pathname: string }, ua?: string): string {
   loc ??= typeof location === "undefined" ? undefined : location;
-  return loc?.pathname.startsWith("/app") ? loc.origin : "http://127.0.0.1:8000";
+  ua ??= typeof navigator === "undefined" ? "" : navigator.userAgent;
+  if (loc?.pathname.startsWith("/app")) return loc.origin;
+  return /Android/i.test(ua) ? TAILNET_SERVER : "http://127.0.0.1:8000";
 }
 
 export function loadConn(): Conn {
@@ -26,7 +41,7 @@ export function loadConn(): Conn {
 
 export function saveConn(c: Conn): void {
   try {
-    localStorage.setItem(KEY, JSON.stringify(c));
+    localStorage.setItem(KEY, JSON.stringify({ server: c.server, token: c.token })); // домашний адрес — отдельно
   } catch {
     /* не критично */
   }
@@ -49,12 +64,12 @@ export function storedElsewhere(local: Conn): boolean {
 }
 
 export function httpUrl(c: Conn, path: string): string {
-  return c.server.replace(/\/+$/, "") + path;
+  return base(c) + path;
 }
 
 /** Чистый адрес WebSocket без токена в URL (авторизация идёт первым сообщением {type: "auth", token}). */
 export function wsBareUrl(c: Conn, path: string): string {
-  const u = new URL(path, c.server.replace(/\/+$/, "") + "/");
+  const u = new URL(path, base(c) + "/");
   u.protocol = u.protocol === "https:" ? "wss:" : "ws:";
   return u.toString();
 }

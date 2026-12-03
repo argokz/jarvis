@@ -9,6 +9,8 @@ import { api, state } from "../lib/state";
 import { time } from "../lib/format";
 import { inviteBase, inviteLink } from "../lib/invite";
 import { qrSvg } from "../lib/qr";
+import { TAILNET_SERVER } from "../lib/config";
+import PairApprove from "./PairApprove.vue";
 
 const BASE_KEY = "jarvis.invite_base";
 function savedBase(): string {
@@ -19,7 +21,8 @@ function savedBase(): string {
   }
 }
 // адрес, по которому ядро видно с других устройств; запоминается, если владелец его поправил
-const base = ref(inviteBase(state.conn.server, savedBase()));
+// с ПК ядро открыто как 127.0.0.1 — для телефона подставляем адрес в tailnet, чтобы QR был сразу
+const base = ref(inviteBase(state.conn.server, savedBase()) || TAILNET_SERVER);
 function saveBase() {
   try {
     localStorage.setItem(BASE_KEY, base.value.trim());
@@ -79,6 +82,19 @@ async function make() {
     busy.value = false;
   }
 }
+/** Свой телефон владельца: код на тот же доступ, что у владельца, но со своим токеном — его можно забрать. */
+async function ownPhone() {
+  busy.value = true;
+  note.value = "";
+  try {
+    invite.value = await api.invite("Телефон владельца", "owner");
+    await load();
+  } catch (e) {
+    note.value = `❌ ${e instanceof Error ? e.message : e}`;
+  } finally {
+    busy.value = false;
+  }
+}
 async function revoke(id: number, name: string) {
   if (!confirm(`Забрать доступ у «${name}»? Устройство отключится сразу.`)) return;
   try {
@@ -103,30 +119,42 @@ onUnmounted(() => clearInterval(tick));
 
 <template>
   <div class="card access">
-    <b>Доступ для остальных</b>
-    <p class="small muted">
-      Выдайте приглашение и отправьте ссылку: человек откроет её на телефоне и войдёт сам. Можно и продиктовать
-      код — его вводят на экране входа вместе с адресом ядра.
-      Забрать доступ можно в любой момент: устройство отключится сразу.
-    </p>
+    <b>Подключить устройство</b>
 
-    <form class="row" @submit.prevent="make">
-      <input v-model="form.name" placeholder="Кому: «Маша», «Планшет на кухне»" maxlength="40" aria-label="Кому выдать доступ" />
-      <select v-model="form.role" aria-label="Роль">
-        <option value="resident">жилец</option>
-        <option value="simple">простой</option>
-      </select>
-      <button class="primary" :disabled="busy || !form.name.trim()">Выдать код</button>
-    </form>
-    <div class="small muted">{{ ROLE_TEXT[form.role] }}</div>
+    <div class="own">
+      <button class="primary" :disabled="busy" @click="ownPhone">📱 Подключить мой телефон</button>
+      <span class="small muted">Появятся QR и код на 10 минут. В приложении Jarvis на телефоне отсканируйте QR или
+        введите код — телефон войдёт как вы, владелец, со всеми правами. Ключ у телефона свой: забрать его можно
+        ниже, главный токен на телефон не попадает.</span>
+    </div>
+
+    <div class="own">
+      <PairApprove @done="load" />
+    </div>
+
+    <details class="others">
+      <summary class="small">Пригласить другого человека — жилец или простой профиль</summary>
+      <form class="row" @submit.prevent="make">
+        <input v-model="form.name" placeholder="Кому: «Маша», «Планшет на кухне»" maxlength="40" aria-label="Кому выдать доступ" />
+        <select v-model="form.role" aria-label="Роль">
+          <option value="resident">жилец</option>
+          <option value="simple">простой</option>
+        </select>
+        <button class="primary" :disabled="busy || !form.name.trim()">Выдать код</button>
+      </form>
+      <div class="small muted">{{ ROLE_TEXT[form.role] }}</div>
+    </details>
 
     <div v-if="invite" class="invite" role="status">
       <div class="small muted">Код для «{{ invite.name }}» · осталось {{ left }}</div>
+      <div v-if="invite.role === 'owner'" class="small">
+        На телефоне: включите Tailscale, откройте Jarvis → «📷 Сканировать QR» и наведите на этот QR. Или введите код.
+      </div>
       <div class="code" aria-label="Код приглашения">{{ invite.code }}</div>
-      <label class="small muted base">
-        Адрес ядра для других устройств
-        <input v-model="base" placeholder="https://имя-пк.tailnet.ts.net" inputmode="url" @change="saveBase" />
-      </label>
+      <details class="small muted base">
+        <summary>Адрес ядра в QR: {{ base || "не указан" }}</summary>
+        <input v-model="base" placeholder="https://имя-пк.tailnet.ts.net" inputmode="url" aria-label="Адрес ядра для других устройств" @change="saveBase" />
+      </details>
       <div v-if="link" class="link-wrap">
         <div v-if="qr" class="qr-box" title="Наведите камеру телефона для входа">
           <svg :viewBox="qr.viewBox" width="164" height="164" role="img" aria-label="QR-код для входа с телефона">
@@ -168,6 +196,10 @@ onUnmounted(() => clearInterval(tick));
 <style scoped>
 .access { display: flex; flex-direction: column; gap: 10px; }
 .row { display: flex; flex-wrap: wrap; gap: 8px; }
+.others { display: flex; flex-direction: column; gap: 8px; }
+.others summary { cursor: pointer; color: var(--muted); }
+.others[open] > * + * { margin-top: 8px; }
+.own { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
 .row input { flex: 1; min-width: 180px; }
 select { font: inherit; color: inherit; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; min-height: 44px; }
 .invite { display: flex; flex-direction: column; gap: 6px; padding: 12px; border-radius: 12px; background: var(--surface-2); border: 1px solid var(--accent); }

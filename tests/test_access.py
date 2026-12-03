@@ -66,7 +66,7 @@ def test_revoked_token_stops_working_at_once(acc):
     assert a.authenticate("") is None and a.authenticate("чужой") is None
 
 
-@pytest.mark.parametrize("name, role", [("", "resident"), ("я" * 41, "resident"), ("Маша", "owner"), ("Маша", "admin")])
+@pytest.mark.parametrize("name, role", [("", "resident"), ("я" * 41, "resident"), ("Маша", "admin"), ("Маша", "")])
 def test_bad_invites_are_refused(acc, name, role):
     with pytest.raises(AccessError):
         acc[0].invite(name, role)
@@ -140,14 +140,36 @@ def test_only_the_owner_hands_out_access(core):
     assert client.get("/access", headers=bearer(masha["token"])).status_code == 403
     listed = client.get("/access", headers=OWNER).json()
     assert [u["name"] for u in listed["users"]] == ["Маша"] and listed["roles"]["resident"] == "жилец"
-    assert client.post("/access/invite", json={"name": "Х", "role": "owner"}, headers=OWNER).status_code == 400
+    assert client.post("/access/invite", json={"name": "Х", "role": "admin"}, headers=OWNER).status_code == 400
+
+
+def test_owner_phone_gets_its_own_revocable_owner_token(core):
+    """Владелец подключает свой телефон кодом: главный токен из .env на телефон не попадает."""
+    api, client = core
+    phone = join(client, "Телефон владельца", "owner")
+    assert phone["role"] == "owner" and phone["token"] != "t0k"
+    me = bearer(phone["token"])
+    assert client.get("/me", headers=me).json()["role"] == "owner"
+    assert client.get("/journal", headers=me).status_code == 200                 # всё, что можно владельцу
+    assert client.get("/access", headers=me).status_code == 200
+    with client.websocket_connect(f"/events/ws?token={phone['token']}") as ws:
+        assert ws.receive_json()["type"] == "hello"
+        api.bus.publish({"type": "journal", "text": "личное"})
+        assert ws.receive_json()["type"] == "journal"                       # владельцу идёт всё
+        assert client.delete(f"/access/{phone['id']}", headers=OWNER).json() == {"ok": True}
+        with pytest.raises(Exception):
+            ws.receive_json()                                                # забрали — лента закрыта сразу
+    assert client.get("/me", headers=me).status_code == 401
+    assert client.get("/me", headers=OWNER).json()["role"] == "owner"           # главный токен работает как работал
 
 
 def test_redeem_needs_no_token_but_a_valid_code(core):
     api, client = core
     assert client.post("/access/redeem", json={"code": "AAAA-AAAA"}).status_code == 403
     guest = join(client, "Планшет", "simple")
-    assert client.get("/me", headers=bearer(guest["token"])).json() == {"role": "simple", "user": "Планшет", "name": api.settings.assistant_name}
+    me = client.get("/me", headers=bearer(guest["token"])).json()
+    assert {k: me[k] for k in ("role", "user", "name")} == {"role": "simple", "user": "Планшет", "name": api.settings.assistant_name}
+    assert "lan" in me                                              # домашний адрес ядра (или пусто)
     assert any(e["name"] == "access_redeem" for e in api.store.recent(5))
 
 
@@ -208,3 +230,39 @@ def test_parallel_requests_with_one_token_all_pass(core):
         codes = list(pool.map(lambda path: client.get(path, headers=masha).status_code,
                               ["/home", "/scenarios", "/schedule", "/me"] * 10))
     assert set(codes) == {200}
+
+
+def test_tv_shows_a_qr_and_the_owner_phone_approves_it(acc):
+    """Вход наоборот: телевизор показывает код, владелец подтверждает с телефона, телевизор забирает токен."""
+    a, clock, _ = acc
+    req = a.pair_start("Телевизор")
+    assert a.pair_poll(req["secret"]) == {"state": "pending"}
+    assert a.pair_info(req["code"].lower())["name"] == "Телевизор"
+    with pytest.raises(AccessError):
+        a.pair_approve(req["code"], "ТВ", "admin")
+    made = a.pair_approve(req["code"], "ТВ в зале", "resident")
+    with pytest.raises(AccessError, match="уже подключено"):
+        a.pair_approve(req["code"], "ТВ", "owner")
+    got = a.pair_poll(req["secret"])
+    assert got["state"] == "approved" and got["role"] == "resident" and a.authenticate(got["token"])["name"] == "ТВ в зале"
+    assert a.pair_poll(req["secret"]) == {"state": "expired"}                   # токен отдаётся один раз
+    assert made["id"] == got["id"]
+    old = a.pair_start("ТВ")
+    clock[0] += 400
+    assert a.pair_poll(old["secret"]) == {"state": "expired"}
+    with pytest.raises(AccessError):
+        a.pair_approve(old["code"], "ТВ", "owner")
+
+
+def test_pairing_is_capped_and_only_the_owner_approves(core):
+    _, client = core
+    req = client.post("/access/pair/start", json={"name": "Телевизор"}).json()
+    assert client.get(f"/access/pair/{req['code']}").status_code == 401
+    assert client.get(f"/access/pair/{req['code']}", headers=OWNER).json()["name"] == "Телевизор"
+    assert client.post("/access/pair/approve", json={"code": req["code"], "role": "owner"}).status_code == 401
+    assert client.post("/access/pair/approve", json={"code": req["code"], "role": "owner"}, headers=OWNER).json()["ok"]
+    tv = client.post("/access/pair/poll", json={"secret": req["secret"]}).json()
+    assert client.get("/me", headers=bearer(tv["token"])).json()["role"] == "owner"
+    for _ in range(8):
+        client.post("/access/pair/start", json={"name": "x"})
+    assert client.post("/access/pair/start", json={"name": "x"}).status_code == 429

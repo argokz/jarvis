@@ -161,6 +161,16 @@ class Settings:
     yandex_music_token: str = field(default_factory=lambda: os.getenv("YANDEX_MUSIC_TOKEN", "").strip())
     station_entity: str = field(default_factory=lambda: os.getenv("JARVIS_STATION_ENTITY", "").strip())
     tv_entity: str = field(default_factory=lambda: os.getenv("JARVIS_TV_ENTITY", "").strip())
+    # Адрес телевизора для ADB (отладка по сети): так приложения открываются по пакету, а каналы — по номеру
+    tv_adb: str = field(default_factory=lambda: os.getenv("JARVIS_TV_ADB", "").strip())
+    # Android-устройства по ADB, которыми управляет ассистент: «Планшет=100.x.y.z:5555; Телефон=…»
+    android: str = field(default_factory=lambda: os.getenv("JARVIS_ANDROID", "").strip())
+    # IP-камеры по RTSP: «Улица=rtsp://user:pass@192.168.0.93:554/11; …» — смотрит только владелец
+    cameras: str = field(default_factory=lambda: os.getenv("JARVIS_CAMERAS", "").strip())
+    record_gb: float = field(default_factory=lambda: float(os.getenv("JARVIS_RECORD_GB", "30") or 30))   # место под записи камер
+    camera_summary_at: str = field(default_factory=lambda: os.getenv("JARVIS_CAMERA_SUMMARY_AT", "08:00").strip())
+    # Ссылка на плейлист M3U, открытый в Perfect Player: по нему каналы включаются по названию
+    tv_playlist: str = field(default_factory=lambda: os.getenv("JARVIS_TV_PLAYLIST", "").strip())
     # Погода (Open-Meteo, без ключа): город названием или «широта, долгота»; пусто — погоды нет
     weather_place: str = field(default_factory=lambda: os.getenv("JARVIS_WEATHER_PLACE", "").strip())
     # Живые состояния на вкладке «Дом»: ядро держит подписку на изменения в Home Assistant

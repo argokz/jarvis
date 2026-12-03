@@ -342,7 +342,7 @@ textarea { resize: vertical; }
 .actions {
   position: sticky; bottom: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
   background: var(--surface); border-top: 1px solid var(--line);
-  padding: 10px 0 calc(14px + env(safe-area-inset-bottom)); margin-top: auto;
+  padding: 10px 0 calc(14px + var(--safe-bottom)); margin-top: auto;
 }
 .actions:empty { border-top: 0; padding-top: 0; }
 .actions button.on { border-color: var(--accent); }

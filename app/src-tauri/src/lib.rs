@@ -1,17 +1,19 @@
 //! Оболочка: окно с веб-клиентом. Логика клиента — в Vue, «мозг» — в ядре.
 //! На ПК оболочка добавляет то, чего веб-странице нельзя: значок в трее (окно закрывается в него и
 //! остаётся наготове), один экземпляр, автозапуск, настройки подключения с этой машины и её службы.
+// службы systemd разбираются только на Linux; на телефоне эта часть модуля не нужна
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod local;
 
 use serde::Serialize;
 use tauri::webview::{PermissionKind, PermissionResponse};
 use tauri::Manager;
 
-/// Что окну можно: только микрофон — для кнопки 🎙. Камера, экран, геопозиция — нет.
+/// Что окну можно: микрофон — для кнопки 🎙, камера — для сканера QR на экране входа. Экран, геопозиция — нет.
 /// На Linux без этого обработчика WebKitGTK молча отказывает, и страница видит «NotAllowedError».
 fn permission(kind: PermissionKind) -> PermissionResponse {
     match kind {
-        PermissionKind::Microphone => PermissionResponse::Allow,
+        PermissionKind::Microphone | PermissionKind::Camera => PermissionResponse::Allow,
         _ => PermissionResponse::Deny,
     }
 }
@@ -34,6 +36,7 @@ struct Service {
 }
 
 /// Есть ли значок в трее: без него окно нельзя прятать — его будет нечем вернуть.
+#[cfg(desktop)]
 struct HasTray(bool);
 
 /// Настройки подключения из .env ядра на этой машине: `JARVIS_ENV_FILE` или `<config>/jarvis/env`
@@ -167,6 +170,7 @@ fn keyring_clear() -> bool {
 fn reveal(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
+        #[cfg(desktop)]
         let _ = window.unminimize();
         let _ = window.set_focus();
         let _ = window.eval("window.dispatchEvent(new CustomEvent('jarvis:tray-wake'))");
@@ -195,6 +199,8 @@ fn trim_memory(app: &tauri::AppHandle) {
 fn show_window(app: tauri::AppHandle) {
     let Some(window) = app.get_webview_window("main") else { return };
     if window.is_visible().unwrap_or(false) {
+        // на телефоне окно одно и всегда на виду, когда приложение открыто: просить внимания нечем
+        #[cfg(desktop)]
         let _ = window.request_user_attention(Some(tauri::UserAttentionType::Informational));
     } else {
         reveal(&app);
@@ -278,7 +284,7 @@ fn hide_quick(app: tauri::AppHandle) {
 
 /// Открыть ссылку в браузере системы: в окне Tauri ссылки наружу не ведут. Только http и https.
 #[tauri::command]
-fn open_external(url: String) -> Result<(), String> {
+fn open_external(app: tauri::AppHandle, url: String) -> Result<(), String> {
     if !local::is_web_url(&url) {
         return Err("открываю только адреса http и https".to_string());
     }
@@ -294,10 +300,19 @@ fn open_external(url: String) -> Result<(), String> {
     };
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     {
+        let _ = app;
         command.arg(&url).spawn().map(|_| ()).map_err(|e| format!("браузер не открылся: {e}"))
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-    Err("на этой системе ссылки открывает сама страница".to_string())
+    #[cfg(mobile)]
+    {
+        use tauri_plugin_opener::OpenerExt;
+        app.opener().open_url(url, None::<&str>).map_err(|e| format!("браузер не открылся: {e}"))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows", mobile)))]
+    {
+        let _ = (app, url);
+        Err("на этой системе ссылки открывает сама страница".to_string())
+    }
 }
 
 #[cfg(desktop)]
@@ -338,6 +353,10 @@ fn tray(app: &tauri::App) -> tauri::Result<()> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let mut builder = tauri::Builder::default();
+    #[cfg(mobile)]
+    {
+        builder = builder.plugin(tauri_plugin_opener::init());
+    }
     #[cfg(desktop)]
     {
         builder = builder

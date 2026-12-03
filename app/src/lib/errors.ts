@@ -12,12 +12,21 @@ export interface Reported {
   extra?: unknown;
 }
 
-type Env = { tauri: boolean; secure: boolean };
+import { isTv } from "./tv";
+
+type Env = { tauri: boolean; secure: boolean; tv?: boolean };
+
+const TV_MIC =
+  "У телевизора нет своего микрофона, а микрофон пульта отдаёт звук только системному ассистенту. " +
+  "Говорите «Джарвис, …» в комнате (слушает компьютер) или с телефона — ответ и действие будут на телевизоре.";
 
 /** Понятная фраза для ошибки. env — где работает страница: в окне приложения или в браузере, по HTTPS или нет. */
 export function humanize(err: unknown, env: Env = detectEnv()): string {
   const name = (err as { name?: string })?.name ?? "";
   const raw = err instanceof Error ? err.message : typeof err === "string" ? err : String(err ?? "");
+  if ((env.tv ?? safeTv()) && /^(NotAllowedError|NotFoundError|OverconstrainedError|NotReadableError|TrackStartError)$/.test(name)) {
+    return TV_MIC;
+  }
   switch (name) {
     case "NotAllowedError":
       return env.tauri
@@ -133,5 +142,13 @@ function safeStorage(): Storage | null {
     return typeof localStorage === "undefined" ? null : localStorage;
   } catch {
     return null;
+  }
+}
+
+function safeTv(): boolean {
+  try {
+    return isTv();
+  } catch {
+    return false;
   }
 }

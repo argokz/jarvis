@@ -23,6 +23,19 @@ MAX_COPIES = 20
 TIMEOUT = 15.0
 CONVERT_TIMEOUT = 120.0
 
+CHROME = ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser")
+MAX_DOWNLOAD = 50 * 1024 * 1024
+
+URL_TOOL = {
+    "name": "print_url",
+    "description": "Напечатать страницу из интернета или файл по ссылке: url — адрес (https://…). PDF и картинки "
+                   "печатаются как есть, обычная страница — как в браузере (PDF без колонтитулов). Сначала найдите "
+                   "нужное (WebSearch или browser_task), потом печатайте; пользователь подтвердит. copies, pages — "
+                   "как у print_file.",
+    "input_schema": {"type": "object", "properties": {"url": {"type": "string"}, "copies": {"type": "integer"},
+                                                      "pages": {"type": "string"}}, "required": ["url"]},
+}
+
 TOOL = {
     "name": "print_file",
     "description": "Напечатать файл на принтере. path — полный путь из find_files. copies — число копий (по "
@@ -102,6 +115,56 @@ class Printer:
             return None  # без pdfinfo число страниц просто не покажем
         return int(found[1]) if found else None
 
+    async def fetch(self, url: str, folder: Path, client=None) -> Path:
+        """Ссылка → файл для печати в folder: PDF/картинка — как есть, страница — PDF через Chrome без окна."""
+        import time as _time
+
+        import httpx
+        if not re.match(r"https?://[^\s]+$", url or ""):
+            raise PrintError("нужна ссылка http(s)://…")
+        folder.mkdir(parents=True, exist_ok=True)
+        stamp = _time.strftime("%Y%m%d-%H%M%S")
+        own = client is None
+        client = client or httpx.AsyncClient(timeout=30, follow_redirects=True,
+                                             headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) Jarvis"})
+        try:
+            async with client.stream("GET", url) as r:
+                if r.status_code >= 400:
+                    raise PrintError(f"страница не открылась: {r.status_code}")
+                kind = r.headers.get("content-type", "").split(";")[0].strip().lower()
+                ext = {"application/pdf": ".pdf", "image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif"}.get(kind)
+                if ext:
+                    path = folder / f"{stamp} web{ext}"
+                    size = 0
+                    with path.open("wb") as f:
+                        async for chunk in r.aiter_bytes():
+                            size += len(chunk)
+                            if size > MAX_DOWNLOAD:
+                                f.close()
+                                path.unlink(missing_ok=True)
+                                raise PrintError("файл по ссылке больше 50 МБ")
+                            f.write(chunk)
+                    return path
+        except httpx.HTTPError as e:
+            raise PrintError(f"ссылка не открылась: {type(e).__name__}") from e
+        finally:
+            if own:
+                await client.aclose()
+        chrome = next((shutil.which(c) for c in CHROME if shutil.which(c)), None)
+        if not chrome:
+            raise PrintError("для печати страниц нужен Chrome или Chromium")
+        path = folder / f"{stamp} страница.pdf"
+        with tempfile.TemporaryDirectory(prefix="jarvis-print-") as profile:
+            await self._run(chrome, "--headless=new", "--disable-gpu", "--no-first-run", "--no-pdf-header-footer",
+                            f"--user-data-dir={profile}", f"--print-to-pdf={path}", url, timeout=90)
+        if not path.exists() or path.stat().st_size < 500:
+            raise PrintError("страницу не получилось превратить в PDF")
+        return path
+
+    async def print_url(self, args: dict, folder: Path, channel: str = "") -> str:
+        path = await self.fetch(str(args.get("url", "")).strip(), folder)
+        return await self.print({**args, "path": str(path), "fit": True}, channel)   # страница в Letter → по листу
+
     async def print(self, args: dict, channel: str = "") -> str:
         path = Path(str(args.get("path") or "")).expanduser()
         if not path.is_absolute() or not files.inside(path, self.roots):
@@ -134,7 +197,7 @@ class Printer:
             if not await self.confirm.ask(f"Напечатать «{path.name}»?", "\n".join(lines), channel=channel):
                 raise PrintError("пользователь не подтвердил печать")
             await self._run("lp", "-d", printer, "-n", str(copies), *(["-P", pages] if pages else []),
-                            "-t", path.name, "--", str(ready))
+                            *(["-o", "fit-to-page"] if args.get("fit") else []), "-t", path.name, "--", str(ready))
         size = f", страниц: {count}" if count and not pages else f", страницы {pages}" if pages else ""
         return (f"Отправил на печать: {path.name}{size}, принтер {printer}."
                 + (" Но " + warning + "." if warning else ""))
